@@ -978,6 +978,9 @@ char *vs_agent_turn(VSContext *c,const char *user){
     char *prompt=dupstr(user),*ans=0,*original=dupstr(user),*task_anchor=0,*last_tool_result=0,*last_directives=0;int round,plan_continues=0,no_progress=0,tool_recoveries=0,malformed_recoveries=0,task_gate_recoveries=0,command_runner_confirmed=0,actual_tool_seen=0,execution_mode=0,cancelled=0,max_rounds=VS_MAX_TOOL_ROUNDS,explore_rounds=0,plan_deferrals=0,empty_completions=0;char step[512];
     {const char *mr=getenv("VIBESOLARIS_MAX_AGENT_ROUNDS");if(mr&&*mr){char *ep=0;long v=strtol(mr,&ep,10);if(ep&&*ep==0&&v>=8&&v<=256)max_rounds=(int)v;}}
     if(!prompt||!original){free(prompt);free(original);return dupstr("out of memory");}
+    /* Reload .vibesolaris/memory.md into the context and, once per session,
+       restore a stored accepted plan so multi-session work survives restarts. */
+    vs_project_state_refresh(c);
     task_anchor=build_task_anchor(c,original);if(!task_anchor)task_anchor=dupstr(original);if(!task_anchor){free(prompt);free(original);return dupstr("out of memory");}
     /* When a plan has been accepted, remind the model which tasks exist and
        which of them are currently unblocked, so directives reference real
@@ -1285,5 +1288,9 @@ char *vs_agent_turn(VSContext *c,const char *user){
         if(!c->suppress_history_once){vs_history_add(c,"user",original);vs_history_add(c,"assistant",ans);}
         else c->suppress_history_once=0;
     }
+    /* Mirror the accepted plan to .vibesolaris/plan.md and append a bounded
+       entry to the per-day session log so the project remembers this turn. */
+    vs_project_state_sync(c);
+    vs_project_state_log_turn(c,original,ans,round);
     free(original);return ans;
 }

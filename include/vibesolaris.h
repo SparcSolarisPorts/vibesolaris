@@ -21,6 +21,7 @@
 #define VS_MAX_PLAN_DEFERRALS 3      /* times an under-researched Auto-mode plan is sent back for verification */
 #define VS_MAX_TOOL_RECOVERIES 12
 #define VS_ACTIVE_TASK_MAX (16U*1024U)
+#define VS_PROJECT_MEMORY_MAX 4096 /* cap for .vibesolaris/memory.md injected into the system prompt */
 #define VS_LONG_TASK_CHECKPOINT 8
 #define VS_AGENT_COMPACT_ROUNDS 8
 #define VS_MAX_AGENT_HISTORY 16
@@ -1034,6 +1035,8 @@ typedef struct {
                                    even with thinking disabled; skip the retry */
     int thinking_retry_futile;     /* consecutive thinking-disabled retries
                                    that still came back with no text */
+    char project_memory[VS_PROJECT_MEMORY_MAX]; /* .vibesolaris/memory.md, injected into the system prompt */
+    int  project_plan_restored;    /* the plan-restore attempt has run this session */
     char cache_key[128];
     VSFileCacheEntry file_cache[VS_MAX_FILE_CACHE];
     int file_cache_count;
@@ -1209,6 +1212,16 @@ const char *vs_workflow_mode_name(VSExecutionMode mode);
 int  vs_workflow_cycle_mode(VSWorkflow *workflow);
 void vs_workflow_clear_pending_task(VSContext *ctx);
 int  vs_workflow_take_pending_task(VSContext *ctx, char *out, size_t cap);
+
+/* Project-local persistent state in <cwd>/.vibesolaris (memory.md, plan.md,
+   sessions/).  refresh() reloads memory and restores a stored plan once per
+   session; sync() mirrors the accepted plan to plan.md; log_turn() appends a
+   bounded entry to sessions/YYYY-MM-DD.md.  All are no-ops when the
+   directory cannot be created. */
+void vs_project_state_refresh(VSContext *ctx);
+void vs_project_state_sync(VSContext *ctx);
+void vs_project_state_log_turn(VSContext *ctx, const char *user, const char *answer, int rounds);
+char *vs_project_memory_prompt_fragment(const VSContext *ctx);
 void vs_init(VSContext *ctx);
 void vs_shutdown(VSContext *ctx);
 void vs_detect_platform(VSContext *ctx);

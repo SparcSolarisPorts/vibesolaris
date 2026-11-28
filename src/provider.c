@@ -589,18 +589,20 @@ char *vs_build_system_prompt(const VSContext *c){
     }
     char *mcp=vs_mcp_prompt_fragment(c);
     char *reasoning_frag=vs_reasoning_prompt_fragment(&c->reasoning);
+    char *project_frag=vs_project_memory_prompt_fragment(c);
     size_t n=strlen(base)+strlen(platform)+strlen(subdoc)+strlen(skills_frag)+strlen(memory_frag)+
         strlen(c->agent_md)+strlen(c->claude_md)+strlen(c->goal)+strlen(c->os_name)+strlen(c->os_release)+strlen(c->arch)+
-        strlen(c->cwd)+strlen(vs_command_shell_name())+(mcp?strlen(mcp):0)+(reasoning_frag?strlen(reasoning_frag):0)+1024;
+        strlen(c->cwd)+strlen(vs_command_shell_name())+(mcp?strlen(mcp):0)+(reasoning_frag?strlen(reasoning_frag):0)+
+        (project_frag?strlen(project_frag):0)+1024;
     char *o=(char*)malloc(n);
-    if(!o){if(mcp)free(mcp);if(reasoning_frag)free(reasoning_frag);return NULL;}
-    snprintf(o,n,"%s%s%s%s%s%sHost OS: %s %s\nCPU architecture: %s\nCommand shell: %s\nWorking directory: %s\n\nAGENT.MD:\n%s\n\nCLAUDE.md:\n%s\n\nPROJECT GOAL:\n%s\n\nMCP TOOLS:\n%s\n",
+    if(!o){if(mcp)free(mcp);if(reasoning_frag)free(reasoning_frag);if(project_frag)free(project_frag);return NULL;}
+    snprintf(o,n,"%s%s%s%s%s%s%sHost OS: %s %s\nCPU architecture: %s\nCommand shell: %s\nWorking directory: %s\n\nAGENT.MD:\n%s\n\nCLAUDE.md:\n%s\n\nPROJECT GOAL:\n%s\n\nMCP TOOLS:\n%s\n",
         base,platform,subdoc,skills_frag[0]?skills_frag:"",memory_frag[0]?memory_frag:"",
-        reasoning_frag?reasoning_frag:"",
+        reasoning_frag?reasoning_frag:"",project_frag?project_frag:"",
         c->os_name,c->os_release,c->arch,vs_command_shell_name(),c->cwd,
         c->agent_md[0]?c->agent_md:"(none)",c->claude_md[0]?c->claude_md:"(none)",
         c->goal[0]?c->goal:"(none)",mcp?mcp:"(none)");
-    if(mcp)free(mcp);if(reasoning_frag)free(reasoning_frag);return o;
+    if(mcp)free(mcp);if(reasoning_frag)free(reasoning_frag);if(project_frag)free(project_frag);return o;
 }
 
 static int add_openai_msg(VSBuf *b,const char *role,const char *content,int *first){

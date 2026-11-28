@@ -35,6 +35,15 @@ static void check(int cond, const char *msg)
 
 int main(void)
 {
+    /* Isolate from the real user account: load_all tests would otherwise see
+       whatever ~/.vibesolaris (or /etc/vibesolaris) holds on the machine
+       running the suite and fail unpredictably. */
+    {
+        static char tmpl[] = "/tmp/vibesolaris-settings-home-XXXXXX";
+        char *home = mkdtemp(tmpl);
+        if (home) setenv("HOME", home, 1);
+    }
+
     /* Test 1: vs_settings_init sets paths */
     {
         VSSettingsStore store;
