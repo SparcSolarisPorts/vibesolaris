@@ -179,6 +179,14 @@ typedef struct {
     size_t input_cursor;
     int scroll_y;
     int auto_scroll;
+    int dirty;              /* a repaint is needed; painted once per loop pass */
+    int spin_tick;          /* throttles busy-spinner repaints */
+    int painted_valid;      /* back_buffer holds a complete current frame */
+    int painted_w, painted_h;
+    int painted_scroll_y;   /* scroll_y the painted chat region reflects */
+    unsigned content_gen;   /* bumped on any chat-content change */
+    unsigned painted_gen;
+    int painted_overlay;    /* last paint included a modal/graph overlay */
     ModalType modal;
     char modal_text[VS_MAX_PATH * 2];
     size_t modal_len;
@@ -289,6 +297,7 @@ static int shortcut_mod(unsigned int state)
 
 static void selection_clear(App *a)
 {
+    if (a->selection.kind != SEL_NONE) a->content_gen++;
     a->selection.kind = SEL_NONE;
     a->selection.message_index = -1;
     a->selection.anchor = a->selection.cursor = 0;
@@ -1239,7 +1248,7 @@ static void add_message(App *a, int role, const char *text)
     memset(m, 0, sizeof(*m));
     m->role = role;
     m->text = ui_dup(text ? text : "");
-    if (m->text) { m->text_len=strlen(m->text);m->text_cap=m->text_len+1;m->layout_valid=0;a->message_count++; }
+    if (m->text) { m->text_len=strlen(m->text);m->text_cap=m->text_len+1;m->layout_valid=0;a->message_count++;a->content_gen++; }
     a->auto_scroll = 1;
 }
 
@@ -1315,7 +1324,7 @@ static void apply_worker_trace(App *a,const UIWorkerEvent *ev)
     k=ev->kind?ev->kind:"activity";d=ev->detail?ev->detail:"";
     if(a->live_trace_message<0||a->live_trace_message>=a->message_count)return;
     m=&a->messages[a->live_trace_message];
-    snprintf(prefix,sizeof(prefix),"%d. [%s] ",ev->step,k[0]?k:"activity");(void)append_trace_text(m,prefix);(void)append_trace_text(m,d);(void)append_trace_text(m,"\n");
+    snprintf(prefix,sizeof(prefix),"%d. [%s] ",ev->step,k[0]?k:"activity");(void)append_trace_text(m,prefix);(void)append_trace_text(m,d);(void)append_trace_text(m,"\n");a->content_gen++;
     m->trace_steps=(unsigned long)ev->step;if(!strcmp(k,"model-request"))m->trace_models++;else if(!strcmp(k,"tool-read")||!strcmp(k,"tool-run")||!strcmp(k,"tool-write")||!strcmp(k,"tool-image")||!strcmp(k,"tool-output")||!strcmp(k,"tool-batch"))m->trace_tools++;else if(!strcmp(k,"mcp-call"))m->trace_mcps++;if(strstr(k,"error"))m->trace_errors++;
     trace_summary_message(m);snprintf(a->status,sizeof(a->status),"Activity %d: [%s] %.380s",ev->step,k[0]?k:"activity",d);a->auto_scroll=1;
 }
@@ -1324,6 +1333,7 @@ static void finish_worker(App *a)
 {
     char *reply=NULL;int ti=a->live_trace_message;
     if(!a||!a->worker_started)return;
+    a->content_gen++;
     pthread_join(a->worker_thread,NULL);a->worker_started=0;
     pthread_mutex_lock(&a->worker_lock);reply=a->worker_reply;a->worker_reply=NULL;pthread_mutex_unlock(&a->worker_lock);
     if(ti>=0&&ti<a->message_count)trace_summary(&a->ctx,a->messages[ti].summary,sizeof(a->messages[ti].summary));
@@ -1338,7 +1348,7 @@ static void finish_worker(App *a)
 static void process_worker_pipe(App *a)
 {
     UIWorkerEvent ev;ssize_t n;size_t got;
-    for(;;){got=0;memset(&ev,0,sizeof(ev));while(got<sizeof(ev)){n=read(a->worker_pipe[0],((char*)&ev)+got,sizeof(ev)-got);if(n<0){if(errno==EINTR)continue;if(errno==EAGAIN||errno==EWOULDBLOCK)return;return;}if(n==0)return;got+=(size_t)n;}if(ev.type==1){vs_trace_phase(ev.kind,ev.detail,a->busy_label,sizeof(a->busy_label));apply_worker_trace(a,&ev);free(ev.kind);free(ev.detail);}else if(ev.type==3){if(a->live_response_message<0){add_message(a,UI_ROLE_ASSISTANT,"");a->live_response_message=a->message_count-1;}if(a->live_response_message>=0&&a->live_response_message<a->message_count){append_stream_sanitized(&a->messages[a->live_response_message],ev.detail?ev.detail:"",ev.detail?strlen(ev.detail):0);a->auto_scroll=1;}free(ev.detail);}else if(ev.type==2){finish_worker(a);return;}if(a->worker_pipe[0]<0)return;}
+    for(;;){got=0;memset(&ev,0,sizeof(ev));while(got<sizeof(ev)){n=read(a->worker_pipe[0],((char*)&ev)+got,sizeof(ev)-got);if(n<0){if(errno==EINTR)continue;if(errno==EAGAIN||errno==EWOULDBLOCK)return;return;}if(n==0)return;got+=(size_t)n;}if(ev.type==1){vs_trace_phase(ev.kind,ev.detail,a->busy_label,sizeof(a->busy_label));apply_worker_trace(a,&ev);free(ev.kind);free(ev.detail);}else if(ev.type==3){if(a->live_response_message<0){add_message(a,UI_ROLE_ASSISTANT,"");a->live_response_message=a->message_count-1;}if(a->live_response_message>=0&&a->live_response_message<a->message_count){append_stream_sanitized(&a->messages[a->live_response_message],ev.detail?ev.detail:"",ev.detail?strlen(ev.detail):0);a->content_gen++;a->auto_scroll=1;}free(ev.detail);}else if(ev.type==2){finish_worker(a);return;}if(a->worker_pipe[0]<0)return;}
 }
 
 static void remove_attachment(App *a, int idx)
@@ -1574,7 +1584,23 @@ static void draw_empty_state(App *a, int chat_top, int chat_bottom, int cx, int 
     draw_text(a, a->small, a->c.muted, cx + cardw + gap + 14, y + 99, "Read, run commands, and edit files");
 }
 
-static void draw_messages(App *a, int chat_top, int chat_bottom, int cx, int cw)
+static void draw_scrollbar(App *a, int chat_top, int chat_bottom, int total)
+{
+    int viewport = chat_bottom - chat_top;
+    int maxscroll = maxi(0, total - viewport);
+    if (maxscroll > 0) {
+        int trackh, thumbh, thumby;
+        trackh = viewport - 8;
+        thumbh = maxi(28, (trackh * viewport) / maxi(viewport, total));
+        thumby = chat_top + 4 + ((trackh - thumbh) * a->scroll_y) / maxscroll;
+        fill_round(a, a->width - 8, thumby, 4, thumbh, 2, a->c.border);
+    }
+}
+
+/* Draw messages with vertical visibility restricted to [clip_top, clip_bottom].
+   When painting into a buffer whose other rows are already correct (blit
+   scrolling), the caller must also set matching GC clip rectangles. */
+static void draw_messages_clip(App *a, int chat_top, int chat_bottom, int cx, int cw, int clip_top, int clip_bottom)
 {
     int total, viewport, maxscroll, i, y, maxbubble, tw, th, bw, bx, by;
     int panel_x, panel_w, panel_h, body_h;
@@ -1600,10 +1626,10 @@ static void draw_messages(App *a, int chat_top, int chat_bottom, int cx, int cw)
             } else bw = maxbubble;
             bx = cx + cw - bw;
             by = y + 5;
-            if (by + th + 20 >= chat_top && by <= chat_bottom) {
+            if (by + th + 20 >= clip_top && by <= clip_bottom) {
                 fill_round(a, bx, by, bw, th + 20, 14, a->c.soft);
                 draw_wrapped_message(a, i, a->font, a->c.text, bx + 14, by + 18, bw - 28, 20,
-                                     chat_top, chat_bottom, a->messages[i].text);
+                                     clip_top, clip_bottom, a->messages[i].text);
             }
         } else if (a->messages[i].role == UI_ROLE_TRACE) {
             panel_x = cx + 42;
@@ -1611,7 +1637,7 @@ static void draw_messages(App *a, int chat_top, int chat_bottom, int cx, int cw)
             body_h = a->messages[i].layout_text_height;
             panel_h = a->messages[i].collapsed ? 34 : 48 + body_h;
             by = y + 2;
-            if (by + panel_h >= chat_top && by <= chat_bottom) {
+            if (by + panel_h >= clip_top && by <= clip_bottom) {
                 fill_round(a, panel_x, by, panel_w, panel_h, 10, a->c.sidebar);
                 stroke_round(a, panel_x, by, panel_w, panel_h, 10, a->c.border);
                 draw_text(a, a->bold, a->c.muted, panel_x + 12, by + 22,
@@ -1622,29 +1648,28 @@ static void draw_messages(App *a, int chat_top, int chat_bottom, int cx, int cw)
                     XSetForeground(a->dpy, a->gc, a->c.border);
                     XDrawLine(a->dpy, a->canvas, a->gc, panel_x + 12, by + 34, panel_x + panel_w - 12, by + 34);
                     draw_wrapped_message(a, i, a->small, a->c.muted, panel_x + 14, by + 52,
-                                         panel_w - 28, 18, chat_top, chat_bottom, a->messages[i].text);
+                                         panel_w - 28, 18, clip_top, clip_bottom, a->messages[i].text);
                 }
             }
         } else {
             th = a->messages[i].layout_text_height;
-            if (y + maxi(th, 26) + 28 >= chat_top && y <= chat_bottom) {
+            if (y + maxi(th, 26) + 28 >= clip_top && y <= clip_bottom) {
                 fill_round(a, cx, y + 4, 28, 28, 14, a->c.accent);
                 draw_text(a, a->bold, a->c.panel, cx + 9, y + 24, "V");
                 strcpy(role, "VibeSolaris");
                 draw_text(a, a->bold, a->c.text, cx + 42, y + 18, role);
                 md_draw_message(a, i, a->font, a->c.text, cx + 42, y + 40, cw - 50, 20,
-                                chat_top, chat_bottom, a->messages[i].text);
+                                clip_top, clip_bottom, a->messages[i].text);
             }
         }
         y += message_step_height(a, i, cw);
     }
-    if (maxscroll > 0) {
-        int trackh, thumbh, thumby;
-        trackh = viewport - 8;
-        thumbh = maxi(28, (trackh * viewport) / maxi(viewport, total));
-        thumby = chat_top + 4 + ((trackh - thumbh) * a->scroll_y) / maxscroll;
-        fill_round(a, a->width - 8, thumby, 4, thumbh, 2, a->c.border);
-    }
+}
+
+static void draw_messages(App *a, int chat_top, int chat_bottom, int cx, int cw)
+{
+    draw_messages_clip(a, chat_top, chat_bottom, cx, cw, chat_top, chat_bottom);
+    draw_scrollbar(a, chat_top, chat_bottom, message_total_height(a, cw));
 }
 
 static int draw_attachment_chips(App *a, int x, int y, int maxw)
@@ -2074,7 +2099,10 @@ static int ensure_back_buffer(App *a)
     return 1;
 }
 
-static void redraw(App *a)
+/* Full repaint of every region into the back buffer, then one full-screen
+   copy to the window.  Expensive; redraw() avoids this whenever the frame
+   regions alone or a blit scroll suffice. */
+static void full_paint(App *a)
 {
     int cx, cw, chat_top, chat_bottom, buffered;
     buffered = ensure_back_buffer(a);
@@ -2095,6 +2123,120 @@ static void redraw(App *a)
                   (unsigned int)a->width, (unsigned int)a->height, 0, 0);
     }
     XFlush(a->dpy);
+}
+
+/* Repaint the non-chat regions (sidebar, topbar, composer) into the back
+   buffer and copy them to the window.  Chat-area pixels are untouched. */
+static void repaint_frame_regions(App *a)
+{
+    int cx, cw, chat_top, chat_bottom, sbw;
+    sbw = sidebar_w(a);
+    chat_top = UI_TOPBAR_H + 10;
+    chat_bottom = a->height - UI_COMPOSER_H + 5;
+    XSetForeground(a->dpy, a->gc, a->c.bg);
+    XFillRectangle(a->dpy, a->canvas, a->gc, 0, 0, (unsigned int)a->width, (unsigned int)chat_top);
+    XFillRectangle(a->dpy, a->canvas, a->gc, 0, chat_bottom,
+                   (unsigned int)a->width, (unsigned int)(a->height - chat_bottom));
+    XFillRectangle(a->dpy, a->canvas, a->gc, 0, chat_top,
+                   (unsigned int)sbw, (unsigned int)(chat_bottom - chat_top));
+    draw_sidebar(a);
+    draw_topbar(a);
+    cx = content_x(a, &cw);
+    draw_composer(a, cx, cw);
+    XCopyArea(a->dpy, a->back_buffer, a->win, a->gc, 0, 0,
+              (unsigned int)a->width, (unsigned int)chat_top, 0, 0);
+    XCopyArea(a->dpy, a->back_buffer, a->win, a->gc, 0, chat_bottom,
+              (unsigned int)a->width, (unsigned int)(a->height - chat_bottom), 0, chat_bottom);
+    XCopyArea(a->dpy, a->back_buffer, a->win, a->gc, 0, chat_top,
+              (unsigned int)sbw, (unsigned int)(chat_bottom - chat_top), 0, chat_top);
+}
+
+/* Shift the painted chat region by d pixels (d > 0: content moves up) and
+   redraw only the exposed band plus the scrollbar column.  This is what makes
+   wheel scrolling fast: a few small copies replace a full re-layout. */
+static void blit_scroll(App *a, int d, int chat_top, int chat_bottom)
+{
+    int sbw = sidebar_w(a);
+    int bw = a->width - sbw, bh = chat_bottom - chat_top;
+    int cx, cw, i, sh, srcy, dsty, band_top, band_bot;
+    XRectangle clip[2];
+    if (d > bh) d = bh;
+    if (d < -bh) d = -bh;
+    if (d > 0) { srcy = chat_top + d; dsty = chat_top; sh = bh - d; band_top = chat_bottom - d; band_bot = chat_bottom; }
+    else { srcy = chat_top; dsty = chat_top - d; sh = bh + d; band_top = chat_top; band_bot = chat_top - d; }
+    if (sh > 0) {
+        Pixmap tmp = XCreatePixmap(a->dpy, a->win, (unsigned int)bw, (unsigned int)sh,
+                                   (unsigned int)DefaultDepth(a->dpy, a->screen));
+        if (tmp) {
+            XCopyArea(a->dpy, a->back_buffer, tmp, a->gc, sbw, srcy,
+                      (unsigned int)bw, (unsigned int)sh, 0, 0);
+            XCopyArea(a->dpy, tmp, a->back_buffer, a->gc, 0, 0,
+                      (unsigned int)bw, (unsigned int)sh, sbw, dsty);
+            XFreePixmap(a->dpy, tmp);
+        } else {
+            XCopyArea(a->dpy, a->back_buffer, a->back_buffer, a->gc, sbw, srcy,
+                      (unsigned int)bw, (unsigned int)sh, sbw, dsty);
+        }
+    }
+    /* GC clip = exposed band plus the scrollbar column (old thumb pixels
+       shifted with the content and must be erased). */
+    clip[0].x = (short)sbw; clip[0].y = (short)band_top;
+    clip[0].width = (unsigned short)bw; clip[0].height = (unsigned short)(band_bot - band_top);
+    clip[1].x = (short)(a->width - 12); clip[1].y = (short)chat_top;
+    clip[1].width = 12; clip[1].height = (unsigned short)bh;
+    XSetClipRectangles(a->dpy, a->gc, 0, 0, clip, 2, Unsorted);
+    XSetForeground(a->dpy, a->gc, a->c.bg);
+    XFillRectangle(a->dpy, a->canvas, a->gc, clip[0].x, clip[0].y, clip[0].width, clip[0].height);
+    XFillRectangle(a->dpy, a->canvas, a->gc, clip[1].x, clip[1].y, clip[1].width, clip[1].height);
+    cx = content_x(a, &cw);
+    draw_messages_clip(a, chat_top, chat_bottom, cx, cw, band_top, band_bot);
+    draw_scrollbar(a, chat_top, chat_bottom, message_total_height(a, cw));
+    XSetClipMask(a->dpy, a->gc, None);
+    for (i = 0; i < 2; i++)
+        XCopyArea(a->dpy, a->back_buffer, a->win, a->gc,
+                  clip[i].x, clip[i].y, clip[i].width, clip[i].height, clip[i].x, clip[i].y);
+}
+
+/* Paint entry point.  When the chat content is unchanged since the last
+   paint, scrolling is served by blit_scroll and only the frame regions are
+   redrawn; anything else falls back to a full paint. */
+static void redraw(App *a)
+{
+    int chat_top, chat_bottom, cw, viewport, total, maxscroll, d;
+    if (!a) return;
+    chat_top = UI_TOPBAR_H + 10;
+    chat_bottom = a->height - UI_COMPOSER_H + 5;
+    (void)content_x(a, &cw);
+    viewport = chat_bottom - chat_top;
+    total = message_total_height(a, cw);
+    maxscroll = maxi(0, total - viewport);
+    if (a->auto_scroll) {
+        a->scroll_y = maxscroll;
+        a->auto_scroll = 0;
+    }
+    if (a->scroll_y < 0) a->scroll_y = 0;
+    if (a->scroll_y > maxscroll) a->scroll_y = maxscroll;
+    d = a->scroll_y - a->painted_scroll_y;
+    if (a->painted_valid && a->painted_w == a->width && a->painted_h == a->height &&
+        a->content_gen == a->painted_gen && !a->graph_open && a->modal == MODAL_NONE &&
+        !a->painted_overlay && ensure_back_buffer(a)) {
+        if (d == 0) {
+            repaint_frame_regions(a);
+        } else {
+            blit_scroll(a, d, chat_top, chat_bottom);
+            repaint_frame_regions(a);
+        }
+        a->painted_scroll_y = a->scroll_y;
+        XFlush(a->dpy);
+        return;
+    }
+    full_paint(a);
+    a->painted_valid = 1;
+    a->painted_w = a->width;
+    a->painted_h = a->height;
+    a->painted_scroll_y = a->scroll_y;
+    a->painted_gen = a->content_gen;
+    a->painted_overlay = (a->modal != MODAL_NONE) || a->graph_open;
 }
 
 static void open_modal(App *a, ModalType m, const char *initial)
@@ -3077,6 +3219,7 @@ static void handle_click(App *a, XButtonEvent *be)
     if (trace_header_at(a, x, y, &mi)) {
         a->messages[mi].collapsed = !a->messages[mi].collapsed;
         a->messages[mi].layout_valid = 0;
+        a->content_gen++;
         selection_clear(a);
         a->auto_scroll = 0;
         return;
@@ -3107,6 +3250,7 @@ static int handle_motion(App *a,XMotionEvent *me)
     }else if(a->selection.kind==SEL_MESSAGE){
         if(message_offset_at(a,me->x,me->y,&mi,&off)&&mi==a->selection.message_index)a->selection.cursor=off;
     }
+    if(old != a->selection.cursor && a->selection.kind==SEL_MESSAGE)a->content_gen++;
     return old != a->selection.cursor;
 }
 
@@ -3286,45 +3430,50 @@ int main(int argc, char **argv)
                                              ev.xclient.message_type == a.xdnd_leave_atom ||
                                              ev.xclient.message_type == a.xdnd_drop_atom)) {
                 handle_xdnd_client(&a, &ev.xclient);
-                redraw(&a);
+                a.dirty = 1;
             } else if (ev.type == ConfigureNotify) {
                 a.width = ev.xconfigure.width;
                 a.height = ev.xconfigure.height;
-                redraw(&a);
+                a.painted_valid = 0;
+                a.dirty = 1;
             } else if (ev.type == Expose) {
-                if (ev.xexpose.count == 0) redraw(&a);
+                if (ev.xexpose.count == 0) { a.painted_valid = 0; a.dirty = 1; }
             } else if (ev.type == KeyPress) {
                 handle_key(&a, &ev.xkey);
-                redraw(&a);
+                a.dirty = 1;
             } else if (ev.type == ButtonPress) {
                 handle_click(&a, &ev.xbutton);
-                redraw(&a);
+                a.dirty = 1;
             } else if (ev.type == MotionNotify) {
                 XEvent last = ev;
                 while (XCheckTypedWindowEvent(a.dpy, a.win, MotionNotify, &ev)) last = ev;
-                if (handle_motion(&a, &last.xmotion)) redraw(&a);
+                if (handle_motion(&a, &last.xmotion)) a.dirty = 1;
             } else if (ev.type == ButtonRelease) {
                 handle_release(&a, &ev.xbutton);
-                redraw(&a);
+                a.dirty = 1;
             } else if (ev.type == SelectionRequest) {
                 handle_selection_request(&a, &ev.xselectionrequest);
             } else if (ev.type == SelectionNotify) {
                 if (ev.xselection.selection == a.xdnd_selection_atom) handle_xdnd_selection(&a, &ev.xselection);
                 else handle_paste_selection(&a, &ev.xselection);
-                redraw(&a);
+                a.dirty = 1;
             } else if (ev.type == PropertyNotify) {
                 handle_paste_property(&a, &ev.xproperty);
                 /* INCR clipboard transfers can arrive in many chunks.  The editor
                    is only changed by paste_commit(), so repaint once at completion
                    instead of repainting the whole chat for every clipboard chunk. */
-                if (!a.paste_incr && ev.xproperty.atom == a.paste_atom) redraw(&a);
+                if (!a.paste_incr && ev.xproperty.atom == a.paste_atom) a.dirty = 1;
             } else if (ev.type == FocusIn) {
-                a.has_focus = 1; a.cursor_visible = 1; if (a.xic) XSetICFocus(a.xic); redraw(&a);
+                a.has_focus = 1; a.cursor_visible = 1; if (a.xic) XSetICFocus(a.xic); a.dirty = 1;
             } else if (ev.type == FocusOut) {
-                a.has_focus = 0; a.cursor_visible = 0; if (a.xic) XUnsetICFocus(a.xic); redraw(&a);
+                a.has_focus = 0; a.cursor_visible = 0; if (a.xic) XUnsetICFocus(a.xic); a.dirty = 1;
             }
         }
         if (!running) break;
+        if (a.dirty) {
+            a.dirty = 0;
+            redraw(&a);
+        }
 
         FD_ZERO(&rfds);
         FD_SET(xfd, &rfds);
@@ -3337,21 +3486,24 @@ int main(int argc, char **argv)
         tv.tv_sec = 0;
         tv.tv_usec = a.worker_busy ? 150000 : 500000;
         rc = select(maxfd + 1, &rfds, (fd_set *)0, (fd_set *)0, &tv);
-        if(rc>0&&a.worker_pipe[0]>=0&&FD_ISSET(a.worker_pipe[0],&rfds)){process_worker_pipe(&a);redraw(&a);}
+        if(rc>0&&a.worker_pipe[0]>=0&&FD_ISSET(a.worker_pipe[0],&rfds)){process_worker_pipe(&a);a.dirty=1;}
         if (a.oauth_flow.active) {
             oauth_msg[0] = 0;
             orc = vs_oauth_poll(&a.ctx, &a.oauth_flow, oauth_msg, sizeof(oauth_msg));
             if (orc != 0) {
                 snprintf(a.status, sizeof(a.status), "%s", oauth_msg[0] ? oauth_msg : (orc > 0 ? "OAuth login completed" : "OAuth login failed"));
-                redraw(&a);
+                a.dirty = 1;
             }
         }
         if (rc == 0) {
             if (a.worker_busy) {
-                redraw(&a);
+                /* Keep the busy spinner and elapsed-time label alive without
+                   repainting the whole window at 7 Hz; stream/trace events
+                   mark dirty on their own when content actually changes. */
+                if ((++a.spin_tick & 3) == 0) a.dirty = 1;
             } else if (a.has_focus) {
                 a.cursor_visible = !a.cursor_visible;
-                redraw(&a);
+                a.dirty = 1;
             }
         } else if (rc < 0 && errno != EINTR) {
             break;
