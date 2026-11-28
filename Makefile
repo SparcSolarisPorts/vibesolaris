@@ -27,8 +27,8 @@ all: vibesolaris vibesolaris-gui
 vibesolaris: $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o src/tui.o src/tui_stream.o src/tui_compositor.o
 	$(CC) $(LDFLAGS) -o vibesolaris $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o src/tui.o src/tui_stream.o src/tui_compositor.o $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS)
 
-vibesolaris-gui: $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o
-	$(CC) $(LDFLAGS) -o vibesolaris-gui $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o $(CURL_LIBS) $(CRYPTO_LIBS) $(X11_LIBS) $(THREAD_LIBS)
+vibesolaris-gui: $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o src/gui_scroll.o
+	$(CC) $(LDFLAGS) -o vibesolaris-gui $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o src/gui_scroll.o $(CURL_LIBS) $(CRYPTO_LIBS) $(X11_LIBS) $(THREAD_LIBS)
 
 src/util.o: src/util.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/util.c -o src/util.o
@@ -84,8 +84,11 @@ src/tui_stream.o: src/tui_stream.c src/tui_stream.h
 src/tui_compositor.o: src/tui_compositor.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/tui_compositor.c -o src/tui_compositor.o
 
-src/gui.o: src/gui.c include/vibesolaris.h src/stream_sanitize.h
+src/gui.o: src/gui.c include/vibesolaris.h src/stream_sanitize.h src/gui_scroll.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/gui.c -o src/gui.o
+
+src/gui_scroll.o: src/gui_scroll.c src/gui_scroll.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/gui_scroll.c -o src/gui_scroll.o
 
 src/stream_sanitize.o: src/stream_sanitize.c src/stream_sanitize.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/stream_sanitize.c -o src/stream_sanitize.o
@@ -289,6 +292,10 @@ test-stream-sanitize:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/stream_sanitize_test.c src/stream_sanitize.c -o /tmp/vibesolaris-stream-sanitize-test
 	/tmp/vibesolaris-stream-sanitize-test
 
+test-gui-scroll:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/gui_scroll_test.c src/gui_scroll.c -o /tmp/vibesolaris-gui-scroll-test
+	/tmp/vibesolaris-gui-scroll-test
+
 test-todo:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/todo_test.c src/todo.c -o /tmp/vibesolaris-todo-test
 	/tmp/vibesolaris-todo-test
@@ -466,7 +473,7 @@ test-phase9:
 	/tmp/vibesolaris-phase9-test
 
 # No X11, libcurl or libcrypto link dependencies.
-test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation
+test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation
 
 # No X11, but these targets link libcurl and libcrypto.
 test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-subagent test-workflow test-claude-oauth test-provider-cache

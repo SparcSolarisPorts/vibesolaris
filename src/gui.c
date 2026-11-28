@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Unlicense */
 #include "vibesolaris.h"
 #include "stream_sanitize.h"
+#include "gui_scroll.h"
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
@@ -2158,24 +2159,25 @@ static void blit_scroll(App *a, int d, int chat_top, int chat_bottom)
 {
     int sbw = sidebar_w(a);
     int bw = a->width - sbw, bh = chat_bottom - chat_top;
-    int cx, cw, i, sh, srcy, dsty, band_top, band_bot;
+    int cx, cw, i;
+    int band_top, band_bot;
+    VSGUIBlitPlan plan;
     XRectangle clip[2];
-    if (d > bh) d = bh;
-    if (d < -bh) d = -bh;
-    if (d > 0) { srcy = chat_top + d; dsty = chat_top; sh = bh - d; band_top = chat_bottom - d; band_bot = chat_bottom; }
-    else { srcy = chat_top; dsty = chat_top - d; sh = bh + d; band_top = chat_top; band_bot = chat_top - d; }
-    if (sh > 0) {
-        Pixmap tmp = XCreatePixmap(a->dpy, a->win, (unsigned int)bw, (unsigned int)sh,
+    vs_gui_blit_plan(d, bh, &plan);
+    band_top = chat_top + plan.band_top;
+    band_bot = chat_top + plan.band_bot;
+    if (plan.shift_h > 0) {
+        Pixmap tmp = XCreatePixmap(a->dpy, a->win, (unsigned int)bw, (unsigned int)plan.shift_h,
                                    (unsigned int)DefaultDepth(a->dpy, a->screen));
         if (tmp) {
-            XCopyArea(a->dpy, a->back_buffer, tmp, a->gc, sbw, srcy,
-                      (unsigned int)bw, (unsigned int)sh, 0, 0);
+            XCopyArea(a->dpy, a->back_buffer, tmp, a->gc, sbw, chat_top + plan.shift_src,
+                      (unsigned int)bw, (unsigned int)plan.shift_h, 0, 0);
             XCopyArea(a->dpy, tmp, a->back_buffer, a->gc, 0, 0,
-                      (unsigned int)bw, (unsigned int)sh, sbw, dsty);
+                      (unsigned int)bw, (unsigned int)plan.shift_h, sbw, chat_top + plan.shift_dst);
             XFreePixmap(a->dpy, tmp);
         } else {
-            XCopyArea(a->dpy, a->back_buffer, a->back_buffer, a->gc, sbw, srcy,
-                      (unsigned int)bw, (unsigned int)sh, sbw, dsty);
+            XCopyArea(a->dpy, a->back_buffer, a->back_buffer, a->gc, sbw, chat_top + plan.shift_src,
+                      (unsigned int)bw, (unsigned int)plan.shift_h, sbw, chat_top + plan.shift_dst);
         }
     }
     /* GC clip = exposed band plus the scrollbar column (old thumb pixels
