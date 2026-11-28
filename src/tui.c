@@ -1300,10 +1300,10 @@ int main(int argc, char **argv)
                 char *r=vs_permission_list(&c.permissions,64);
                 if(r){cprintf(T_BOLD T_BLUE,"Permission rules\n");printf("%s",r);free(r);}
             } else if(!strncmp(arg,"allow ",6)){
-                if(vs_permission_add_rule(&c.permissions,arg+6,1)==0)successf("Permission allowed: %s\n",arg+6);
+                if(vs_permission_add_rule(&c.permissions,arg+6,1)==0){vs_permission_persist_default(&c.permissions);successf("Permission allowed: %s\n",arg+6);}
                 else errorf("Permission rule limit reached\n");
             } else if(!strncmp(arg,"deny ",5)){
-                if(vs_permission_add_rule(&c.permissions,arg+5,0)==0)successf("Permission denied: %s\n",arg+5);
+                if(vs_permission_add_rule(&c.permissions,arg+5,0)==0){vs_permission_persist_default(&c.permissions);successf("Permission denied: %s\n",arg+5);}
                 else errorf("Permission rule limit reached\n");
             } else {
                 errorf("usage: /permission list|allow TOOL|deny TOOL\n");
@@ -1660,7 +1660,12 @@ int main(int argc, char **argv)
                             }
                             if(!strcmp(fs_line,"/help")){
                                 vs_tui_compositor_clear(&comp);
-                                vs_tui_compositor_append_stream(&comp,"Type /tui prompt to exit full-screen mode.\n",58);
+                                vs_tui_compositor_append_stream(&comp,"Type /tui prompt to exit full-screen mode. Type /sidebar to toggle the sub-agent sidebar.\n",90);
+                                vs_tui_compositor_render(&comp,&c);
+                                continue;
+                            }
+                            if(!strcmp(fs_line,"/sidebar")){
+                                comp.sidebar_visible=!comp.sidebar_visible;
                                 vs_tui_compositor_render(&comp,&c);
                                 continue;
                             }

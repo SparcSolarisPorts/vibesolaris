@@ -220,6 +220,8 @@ test-agent:
 	/tmp/vibesolaris-agent-compaction-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_native_tools_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-native-tools-test
 	/tmp/vibesolaris-agent-native-tools-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_permission_enforcement_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-enforce-test
+	/tmp/vibesolaris-agent-enforce-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_extended_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-extended-test
 	/tmp/vibesolaris-agent-extended-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/graph_test.c src/graph.c -o /tmp/vibesolaris-graph-test

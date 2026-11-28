@@ -213,6 +213,32 @@ char *vs_permission_list(VSPermissionStore *store, int max_lines)
     return buf;
 }
 
+/* Default rule file: ~/.vibesolaris/permissions.txt. Format round-trips
+ * between vs_permission_load and vs_permission_persist. */
+static void permission_default_path(char *out, size_t cap)
+{
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    snprintf(out, cap, "%s/.vibesolaris/permissions.txt", home);
+}
+
+int vs_permission_load_default(VSPermissionStore *store)
+{
+    char path[512];
+    if (!store) return -1;
+    permission_default_path(path, sizeof(path));
+    vs_permission_load(store, path);
+    return 0;
+}
+
+int vs_permission_persist_default(VSPermissionStore *store)
+{
+    char path[512];
+    if (!store) return -1;
+    permission_default_path(path, sizeof(path));
+    return vs_permission_persist(store, path);
+}
+
 void vs_permission_load(VSPermissionStore *store, const char *path)
 {
     FILE *f;

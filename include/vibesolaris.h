@@ -1350,7 +1350,7 @@ void vs_tui_compositor_add_line(VSTUICompositor *comp, const char *line);
 void vs_tui_compositor_add_lines(VSTUICompositor *comp, const char *text);
 void vs_tui_compositor_render(const VSTUICompositor *comp, const VSContext *ctx);
 void vs_tui_compositor_render_status_bar(const VSTUICompositor *comp, const VSContext *ctx);
-void vs_tui_compositor_render_sidebar(VSTUICompositor *comp, const VSCoordinator *coord);
+void vs_tui_compositor_render_sidebar(VSTUICompositor *comp, const VSContext *ctx);
 void vs_tui_compositor_render_input(VSTUICompositor *comp);
 void vs_tui_compositor_scroll_up(VSTUICompositor *comp, int lines);
 void vs_tui_compositor_scroll_down(VSTUICompositor *comp, int lines);
@@ -1508,6 +1508,8 @@ int  vs_permission_clear(VSPermissionStore *store);
 char *vs_permission_list(VSPermissionStore *store, int max_lines);
 void vs_permission_load(VSPermissionStore *store, const char *path);
 int  vs_permission_persist(VSPermissionStore *store, const char *path);
+int  vs_permission_load_default(VSPermissionStore *store);
+int  vs_permission_persist_default(VSPermissionStore *store);
 
 /* ---- Task management: cross-session tasks ---- */
 void vs_task_init(VSTaskStore *store, const char *path);

@@ -218,7 +218,7 @@ void vs_tui_compositor_render(const VSTUICompositor *comp, const VSContext *ctx)
 
     /* Sidebar */
     if (comp->sidebar_visible) {
-        /* Will be filled by render_sidebar */
+        vs_tui_compositor_render_sidebar((VSTUICompositor*)comp, ctx);
     }
 
     /* Status bar */
@@ -295,29 +295,34 @@ void vs_tui_compositor_render_status_bar(const VSTUICompositor *comp, const VSCo
     fflush(stdout);
 }
 
-void vs_tui_compositor_render_sidebar(VSTUICompositor *comp, const VSCoordinator *coord)
+void vs_tui_compositor_render_sidebar(VSTUICompositor *comp, const VSContext *ctx)
 {
-    if (!comp->sidebar_visible || !coord) return;
+    if (!comp->sidebar_visible || !ctx) return;
 
     int start_col = comp->term_cols - comp->sidebar_width + 1;
     int row = 1;
+    int active = 0, i;
 
-    /* Sidebar header */
+    /* Sidebar header. Live sub-agent records come from the context (the
+       same VSSubagentRecord list the TUI /subagents view renders), not from
+       the dormant coordinator infrastructure. */
+    for (i = 0; i < ctx->subagent_record_count; i++)
+        if (ctx->subagents[i].status == 0) active++;
     printf(CSI "%d;%dH" ERASE_LINE BOLD COLOR_CYAN, row, start_col);
-    printf(" Agents (%d) ", vs_coordinator_active_count(coord));
+    printf(" Agents (%d/%d) ", active, ctx->subagent_record_count);
     row++;
 
     /* Agent list */
-    for (int i = 0; i < coord->agent_count && row < comp->term_rows - 2; i++) {
-        const VSCoordinatorAgent *a = &coord->agents[i];
+    for (i = 0; i < ctx->subagent_record_count && row < comp->term_rows - 2; i++) {
+        const VSSubagentRecord *a = &ctx->subagents[i];
         const char *status_str;
         const char *color;
 
         switch (a->status) {
-            case VS_AGENT_STATUS_RUNNING: status_str = "RUN"; color = COLOR_GREEN; break;
-            case VS_AGENT_STATUS_COMPLETED: status_str = "DON"; color = DIM; break;
-            case VS_AGENT_STATUS_FAILED: status_str = "ERR"; color = COLOR_RED; break;
-            case VS_AGENT_STATUS_CANCELLED: status_str = "STP"; color = COLOR_YELLOW; break;
+            case 0: status_str = "RUN"; color = COLOR_GREEN; break;   /* running */
+            case 1: status_str = "DON"; color = DIM; break;          /* completed */
+            case 2: status_str = "STP"; color = COLOR_YELLOW; break; /* stopped */
+            case 3: status_str = "ERR"; color = COLOR_RED; break;    /* failed/limited */
             default: status_str = "..."; color = DIM; break;
         }
 

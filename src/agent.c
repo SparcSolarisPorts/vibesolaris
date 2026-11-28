@@ -109,6 +109,16 @@ static void agent_compact_impl(VSContext *c,const char *task,int completed_round
        and restore the pending one-shot attachment range afterwards. */
     saved_attachment_from=c->attachment_send_from;
     c->attachment_send_from=c->attachment_count;
+    /* PreCompact hooks fire here, while the pre-compaction working state is
+       still intact. The summary handed to hooks is the previous checkpoint,
+       sanitized of shell-hostile characters because hooks embed it in a
+       shell command line. */
+    if(c->hooks.hook_count){
+        char sum[512];size_t si;const char *src=c->agent_checkpoint?c->agent_checkpoint:"";
+        for(si=0;src[si]&&si<sizeof(sum)-1;si++){char ch=src[si];sum[si]=(ch=='"'||ch=='\n'||ch=='\r'||ch=='`'||ch=='$')?' ':ch;}
+        sum[si]=0;
+        vs_hooks_run_pre_compact(&c->hooks,sum);
+    }
     summary=vs_chat(c,p);
     c->attachment_send_from=saved_attachment_from;
     c->stream_callback=saved_stream;c->stream_callback_data=saved_stream_data;
@@ -511,6 +521,48 @@ static char *execute_tool(VSContext *c,const char *d,int *command_runner_confirm
     char op[64];const char *p=d?d+10:"";size_t i=0;char *r;
     while(p[i]&&i<sizeof(op)-1&&!isspace((unsigned char)p[i])){op[i]=p[i];i++;}
     op[i]=0;
+    /* Enforce permission rules (/permission allow|deny TOOL) and the Auto Mode
+       risk classifier at this single dispatch chokepoint, which every serial
+       and parallel batch path flows through. With no rules configured and
+       Auto Mode off both checks are no-ops (default allow). Tool names are
+       matched under both the native VS name and the Claude-Code-style alias
+       (run=Bash, write=Write, ...) so rules written for either convention
+       apply. */
+    if(c){
+        const char *mapped=op;
+        char *ppath=attr(d,"path");char *a1;
+        if(!strcmp(op,"run"))mapped="Bash";
+        else if(!strcmp(op,"write"))mapped="Write";
+        else if(!strcmp(op,"read"))mapped="Read";
+        else if(!strcmp(op,"edit"))mapped="Edit";
+        else if(!strcmp(op,"web_search"))mapped="WebSearch";
+        else if(!strcmp(op,"web_fetch"))mapped="WebFetch";
+        else if(!strcmp(op,"subagent"))mapped="Task";
+        if(ppath)unesc(ppath);
+        /* For run, the permission "path" is the command line itself, so rules
+           like Bash(rm ) can match what is actually being executed. */
+        if((!ppath||!*ppath)&&!strcmp(op,"run")){free(ppath);ppath=attr(d,"cmd");if(ppath)unesc(ppath);}
+        if(vs_permission_check(&c->permissions,mapped,ppath&&*ppath?ppath:NULL)==0||
+           vs_permission_check(&c->permissions,op,ppath&&*ppath?ppath:NULL)==0){
+            char msg[256];
+            snprintf(msg,sizeof(msg),"ERROR: tool '%s' denied by a permission rule (see /permission list)",mapped);
+            vs_trace(c,"permission",msg);free(ppath);return dupstr(msg);
+        }
+        /* Auto Mode classifies on the native op name; for run the command
+           text itself is the risky surface, so classify that. */
+        a1=attr(d,"cmd");if(!a1||!*a1){free(a1);a1=ppath?dupstr(ppath):0;}
+        if(!a1||!*a1){free(a1);a1=dupstr(d?d+10+strlen(op):"");}
+        {int cls=vs_auto_mode_classify(&c->auto_mode,op,a1?a1:"");
+        if(vs_auto_mode_should_block(&c->auto_mode,cls)){
+            char msg[256];
+            snprintf(msg,sizeof(msg),"ERROR: tool '%s' blocked by Auto Mode risk classification (see /auto-mode rules)",mapped);
+            vs_trace(c,"auto-mode",msg);free(a1);free(ppath);return dupstr(msg);
+        }else if(cls==VS_AUTO_MODE_RISKY&&c->auto_mode.enabled){
+            char msg[160];
+            snprintf(msg,sizeof(msg),"auto mode: risky tool '%s' allowed (logged)",mapped);
+            vs_trace(c,"auto-mode",msg);}}
+        free(a1);free(ppath);
+    }
     if(c&&c->hooks.hook_count)vs_hooks_run_pre(&c->hooks,op);
     r=execute_tool_inner(c,d,command_runner_confirmed);
     if(c&&c->hooks.hook_count)vs_hooks_run_post(&c->hooks,op,r?r:"");

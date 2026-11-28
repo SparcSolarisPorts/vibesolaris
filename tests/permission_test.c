@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int tests = 0;
 static int passed = 0;
@@ -124,6 +126,47 @@ int main(void) {
 
     /* Cleanup */
     system("rm -f /tmp/vs_perm_test.txt");
+
+    /* --- Default path round-trip (isolated HOME) ---
+     * vs_permission_load_default/persist_default use
+     * ~/.vibesolaris/permissions.txt and back both startup rule loading and
+     * the /permission persistence wired into the UIs. */
+    printf("  default path round-trip:\n");
+    {
+        char tmpdir[256];
+        char old_home[1024];
+        const char *home = getenv("HOME");
+        VSPermissionStore loaded;
+        snprintf(old_home, sizeof(old_home), "%s", home ? home : "");
+        snprintf(tmpdir, sizeof(tmpdir), "/tmp/vs-perm-home-%ld", (long)getpid());
+        if (mkdir(tmpdir, 0700) != 0 && access(tmpdir, F_OK) != 0) {
+            check(0, "create temp HOME dir");
+        } else {
+            char vsdir[512];
+            snprintf(vsdir, sizeof(vsdir), "%s/.vibesolaris", tmpdir);
+            if (mkdir(vsdir, 0700) != 0 && access(vsdir, F_OK) != 0) {
+                check(0, "create temp .vibesolaris dir");
+            } else {
+                setenv("HOME", tmpdir, 1);
+                vs_permission_clear(&store);
+                vs_permission_add_rule(&store, "Bash(rm )", 0);
+                vs_permission_add_rule(&store, "Write", 1);
+                check(vs_permission_persist_default(&store) == 0, "persist_default returns 0");
+                vs_permission_init(&loaded);
+                check(vs_permission_load_default(&loaded) == 0, "load_default returns 0");
+                check(loaded.rule_count == 2, "default round-trip loaded 2 rules");
+                check(vs_permission_check(&loaded, "Bash", "rm -rf /") == 0, "default round-trip path rule works");
+                check(vs_permission_check(&loaded, "Write", "x.txt") == 1, "default round-trip allow works");
+                setenv("HOME", old_home, 1);
+                system("rm -rf /tmp/vs-perm-home-XXXXXX 2>/dev/null");
+                {
+                    char cleanup[600];
+                    snprintf(cleanup, sizeof(cleanup), "rm -rf %s", tmpdir);
+                    system(cleanup);
+                }
+            }
+        }
+    }
 
     printf("\nResult: %d/%d tests passed\n", passed, tests);
     return (passed == tests) ? 0 : 1;

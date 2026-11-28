@@ -224,7 +224,10 @@ static const char *provider_labels[] = {
 static const char *gui_slash_commands[] = {
     "/web ", "/graph files", "/graph fields", "/trace", "/usage", "/help", "/clear",
     "/mode auto", "/mode plan", "/mode manual", "/mode status", "/plan", "/plan accept", "/plan approve-action", "/plan reject", "/plan revise", "/subagent ",
-    "/resume", "/conversations", "/plans", "/custom-commands list", NULL
+    "/resume", "/conversations", "/plans", "/custom-commands list",
+    "/rewind", "/rewind list", "/rewind mark ", "/rewind to ", "/checkpoint create", "/checkpoint rollback", "/checkpoint list",
+    "/permission list", "/permission allow ", "/permission deny ", "/auto-mode on", "/auto-mode off", "/auto-mode status", "/auto-mode rules",
+    "/mcp list", "/mcp refresh", "/mcp tools", "/mcp add-stdio ", "/mcp add-http ", "/mcp remove ", NULL
 };
 
 
@@ -2218,7 +2221,7 @@ static void send_message(App *a)
         trace_summary(&a->ctx,info,sizeof(info));add_message(a,UI_ROLE_ASSISTANT,info);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
     }
     if(!strcmp(a->input,"/help")){
-        add_message(a,UI_ROLE_ASSISTANT,"Quick commands: /web QUERY searches online; /graph files opens the dependency graph; /graph fields opens the C/C++ struct-field graph; /usage shows token use; /trace summarizes recent activity; /clear starts a clean chat; /resume restores this project's saved conversation; /conversations lists saved conversations; /plans shows plan history; /custom-commands list lists custom .md commands from ~/.vibesolaris/commands (type /name to run one). Press Tab while typing / to complete. Ctrl+G opens the file graph and Ctrl+Shift+G opens the field graph.");
+        add_message(a,UI_ROLE_ASSISTANT,"Quick commands: /web QUERY searches online; /graph files opens the dependency graph; /graph fields opens the C/C++ struct-field graph; /usage shows token use; /trace summarizes recent activity; /clear starts a clean chat; /resume restores this project's saved conversation; /conversations lists saved conversations; /plans shows plan history; /custom-commands list lists custom .md commands from ~/.vibesolaris/commands (type /name to run one); /rewind [N]|mark LABEL|to LABEL|list manages rewind points; /checkpoint create|rollback|list snapshots and restores the working tree; /permission list|allow TOOL|deny TOOL sets tool permission rules that the agent enforces; /auto-mode on|off|status|rules toggles the risk classifier that blocks dangerous commands; /mcp list|refresh|tools|add-stdio|add-http|remove manages MCP servers. Press Tab while typing / to complete. Ctrl+G opens the file graph and Ctrl+Shift+G opens the field graph.");
         a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
     }
     /* Conversation persistence, same semantics as the TUI /resume family. */
@@ -2226,6 +2229,53 @@ static void send_message(App *a)
     if(!strncmp(a->input,"/resume ",8)){const char *rid=a->input+8;if(vs_conversation_load(&a->ctx,rid)==0){char note[2048];snprintf(info,sizeof(info),"Resumed conversation %s (%d message(s)).",rid,a->ctx.history_count);add_message(a,UI_ROLE_ASSISTANT,info);if(vs_project_plan_context_note(&a->ctx,note,sizeof(note))==0){vs_history_add(&a->ctx,"system",note);add_message(a,UI_ROLE_ASSISTANT,note);}}else{snprintf(info,sizeof(info),"No saved conversation named \"%s\" (see /conversations).",rid);add_message(a,UI_ROLE_ASSISTANT,info);}a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
     if(!strcmp(a->input,"/resume")){char cid[96];vs_conversation_id_for_cwd(a->ctx.cwd,cid,sizeof(cid));if(vs_conversation_load(&a->ctx,cid)==0){char note[2048];snprintf(info,sizeof(info),"Resumed this project's conversation (%d message(s)).",a->ctx.history_count);add_message(a,UI_ROLE_ASSISTANT,info);if(vs_project_plan_context_note(&a->ctx,note,sizeof(note))==0){vs_history_add(&a->ctx,"system",note);add_message(a,UI_ROLE_ASSISTANT,note);}}else{snprintf(info,sizeof(info),"No saved conversation for this project yet (%s); it is saved automatically as you work.",cid);add_message(a,UI_ROLE_ASSISTANT,info);}a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
     if(!strcmp(a->input,"/plans")){char *l=vs_project_plans_list(&a->ctx);add_message(a,UI_ROLE_ASSISTANT,l?l:"No plan history.");free(l);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
+    /* Rewind, checkpoints, permissions, MCP, and Auto Mode management — the
+       same local commands the TUI has had; mutating forms refuse to run
+       while the agent worker is busy, like /mode does. */
+    if(!strncmp(a->input,"/rewind",7)&&(a->input[7]==0||a->input[7]==' ')){
+        const char *arg=a->input[7]?a->input+8:"";
+        if(a->worker_busy&&(arg[0]==0||strcmp(arg,"list"))){snprintf(a->status,sizeof(a->status),"Rewind cannot change history while the agent is running");return;}
+        if(!strcmp(arg,"list")){char *r=vs_rewind_list(&a->ctx.rewind,20);add_message(a,UI_ROLE_ASSISTANT,r?r:"No rewind state.");free(r);}
+        else if(!strncmp(arg,"mark ",5)){int idx=vs_rewind_mark(&a->ctx.rewind,arg+5);a->ctx.rewind.last_history_count=a->ctx.history_count;if(idx>=0)snprintf(info,sizeof(info),"Rewind marker '%s' set at position %d.",arg+5,idx);else snprintf(info,sizeof(info),"Could not set rewind marker '%s' (limit reached).",arg+5);add_message(a,UI_ROLE_ASSISTANT,info);}
+        else if(!strncmp(arg,"to ",3)){int removed=vs_rewind_to_marker(&a->ctx.rewind,&a->ctx,arg+3);if(removed>0)snprintf(info,sizeof(info),"Rewound to marker '%s' (%d message(s) removed).",arg+3,removed);else snprintf(info,sizeof(info),"No rewind marker named '%s'.",arg+3);add_message(a,UI_ROLE_ASSISTANT,info);}
+        else{long n=1;char *end=0;if(arg[0]){n=strtol(arg,&end,10);if(end==arg||*end||n<1){snprintf(info,sizeof(info),"Usage: /rewind [N] | /rewind mark LABEL | /rewind to LABEL | /rewind list");add_message(a,UI_ROLE_ASSISTANT,info);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}}if(n>1000)n=1000;{int removed=vs_rewind_undo(&a->ctx.rewind,&a->ctx,(int)n);if(removed>0)snprintf(info,sizeof(info),"Rewound %d message(s).",removed);else snprintf(info,sizeof(info),"Nothing to rewind.");add_message(a,UI_ROLE_ASSISTANT,info);}}
+        a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);slash_reset(a);return;
+    }
+    if(!strncmp(a->input,"/checkpoint",11)&&(a->input[11]==0||a->input[11]==' ')){
+        const char *arg=a->input[11]?a->input+12:"";
+        if(!strcmp(arg,"list")||arg[0]==0){char *r=vs_checkpoint_list(&a->ctx.checkpoints,16);add_message(a,UI_ROLE_ASSISTANT,r?r:"No checkpoints.");free(r);}
+        else if(!strcmp(arg,"create")){if(a->worker_busy){snprintf(a->status,sizeof(a->status),"Checkpoint cannot be created while the agent is running");return;}int rc=vs_checkpoint_create(&a->ctx.checkpoints,"manual checkpoint");if(rc>=0)snprintf(info,sizeof(info),"Checkpoint created: %s",a->ctx.checkpoints.entries[rc].id);else snprintf(info,sizeof(info),"No changes to checkpoint (working tree clean).");add_message(a,UI_ROLE_ASSISTANT,info);}
+        else if(!strcmp(arg,"rollback")){if(a->worker_busy){snprintf(a->status,sizeof(a->status),"Checkpoint rollback cannot run while the agent is running");return;}int rc=vs_checkpoint_rollback(&a->ctx.checkpoints,NULL);if(rc==0)snprintf(info,sizeof(info),"Rolled back to previous checkpoint.");else snprintf(info,sizeof(info),"No checkpoint to rollback.");add_message(a,UI_ROLE_ASSISTANT,info);}
+        else{snprintf(info,sizeof(info),"Usage: /checkpoint create|rollback|list");add_message(a,UI_ROLE_ASSISTANT,info);}
+        a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);slash_reset(a);return;
+    }
+    if(!strncmp(a->input,"/permission ",12)){
+        char *arg=a->input+12;
+        if(!strcmp(arg,"list")||!arg[0]){char *r=vs_permission_list(&a->ctx.permissions,64);add_message(a,UI_ROLE_ASSISTANT,r?r:"No permission rules configured.");free(r);}
+        else if(!strncmp(arg,"allow ",6)){if(a->worker_busy){snprintf(a->status,sizeof(a->status),"Permission rules cannot change while the agent is running");return;}if(vs_permission_add_rule(&a->ctx.permissions,arg+6,1)==0){vs_permission_persist_default(&a->ctx.permissions);snprintf(info,sizeof(info),"Permission allowed: %s",arg+6);add_message(a,UI_ROLE_ASSISTANT,info);}else{snprintf(info,sizeof(info),"Permission rule limit reached.");add_message(a,UI_ROLE_ASSISTANT,info);}}
+        else if(!strncmp(arg,"deny ",5)){if(a->worker_busy){snprintf(a->status,sizeof(a->status),"Permission rules cannot change while the agent is running");return;}if(vs_permission_add_rule(&a->ctx.permissions,arg+5,0)==0){vs_permission_persist_default(&a->ctx.permissions);snprintf(info,sizeof(info),"Permission denied: %s",arg+5);add_message(a,UI_ROLE_ASSISTANT,info);}else{snprintf(info,sizeof(info),"Permission rule limit reached.");add_message(a,UI_ROLE_ASSISTANT,info);}}
+        else{snprintf(info,sizeof(info),"Usage: /permission list|allow TOOL|deny TOOL");add_message(a,UI_ROLE_ASSISTANT,info);}
+        a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
+    }
+    if(!strncmp(a->input,"/auto-mode",10)&&(a->input[10]==0||a->input[10]==' ')){
+        const char *arg=a->input[10]?a->input+11:"";
+        if(!strcmp(arg,"on")){a->ctx.auto_mode.enabled=1;vs_auto_mode_persist(&a->ctx.auto_mode);snprintf(info,sizeof(info),"Auto Mode enabled: blocked tools are refused and risky tools are logged before execution.");add_message(a,UI_ROLE_ASSISTANT,info);}
+        else if(!strcmp(arg,"off")){a->ctx.auto_mode.enabled=0;vs_auto_mode_persist(&a->ctx.auto_mode);snprintf(info,sizeof(info),"Auto Mode disabled.");add_message(a,UI_ROLE_ASSISTANT,info);}
+        else if(!strcmp(arg,"rules")){char *r=vs_auto_mode_list_rules(&a->ctx.auto_mode,32);add_message(a,UI_ROLE_ASSISTANT,r?r:"Auto Mode rules unavailable.");free(r);}
+        else{snprintf(info,sizeof(info),"Auto Mode is %s (%d rule(s)). Usage: /auto-mode on|off|status|rules",a->ctx.auto_mode.enabled?"enabled":"disabled",a->ctx.auto_mode.rule_count);add_message(a,UI_ROLE_ASSISTANT,info);}
+        a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
+    }
+    if(!strncmp(a->input,"/mcp ",5)){
+        char *arg=a->input+5;
+        if(!strcmp(arg,"list")){int i;char buf[4096];size_t used=0;buf[0]=0;if(!a->ctx.mcp_server_count)snprintf(buf,sizeof(buf),"No MCP servers configured.");for(i=0;i<a->ctx.mcp_server_count&&used<sizeof(buf)-160;i++){used+=(size_t)snprintf(buf+used,sizeof(buf)-used,"%d: %s [%s] %s%s\n",i,a->ctx.mcp_servers[i].name,a->ctx.mcp_servers[i].transport==VS_MCP_HTTP?"http":"stdio",a->ctx.mcp_servers[i].target,a->ctx.mcp_servers[i].enabled?"":" (disabled)");}add_message(a,UI_ROLE_ASSISTANT,buf);}
+        else if(!strcmp(arg,"tools")){int i;char *buf=(char*)malloc(8192);size_t used=0;if(!buf)return;if(!a->ctx.mcp_tool_count)(void)vs_mcp_refresh_all(&a->ctx,0);if(!a->ctx.mcp_tool_count)snprintf(buf,8192,"No MCP tools discovered.");else buf[0]=0;for(i=0;i<a->ctx.mcp_tool_count&&used<8000;i++){used+=(size_t)snprintf(buf+used,8192-used,"%s.%s - %s\n",a->ctx.mcp_tools[i].server,a->ctx.mcp_tools[i].name,a->ctx.mcp_tools[i].description);}add_message(a,UI_ROLE_ASSISTANT,buf);free(buf);}
+        else if(!strcmp(arg,"refresh")){if(a->worker_busy){snprintf(a->status,sizeof(a->status),"MCP catalogue cannot refresh while the agent is running");return;}int n=vs_mcp_refresh_all(&a->ctx,1);if(n>=0){snprintf(info,sizeof(info),"MCP catalogue refreshed: %d tool(s).",n);add_message(a,UI_ROLE_ASSISTANT,info);}else{snprintf(info,sizeof(info),"MCP refresh failed.");add_message(a,UI_ROLE_ASSISTANT,info);}}
+        else if(!strncmp(arg,"add-stdio ",10)||!strncmp(arg,"add-stdin ",10)){char *p=arg+10,*sp;if(a->worker_busy){snprintf(a->status,sizeof(a->status),"MCP servers cannot change while the agent is running");return;}sp=strchr(p,' ');if(!sp){snprintf(info,sizeof(info),"Usage: /mcp add-stdio NAME COMMAND");add_message(a,UI_ROLE_ASSISTANT,info);}else{*sp=0;if(vs_mcp_add_stdio(&a->ctx,p,sp+1)==0){snprintf(info,sizeof(info),"stdio MCP saved: %s",p);add_message(a,UI_ROLE_ASSISTANT,info);}else{snprintf(info,sizeof(info),"MCP add failed.");add_message(a,UI_ROLE_ASSISTANT,info);}}}
+        else if(!strncmp(arg,"add-http ",9)){char *p=arg+9,*sp,*url,*tok=0,*sp2;if(a->worker_busy){snprintf(a->status,sizeof(a->status),"MCP servers cannot change while the agent is running");return;}sp=strchr(p,' ');if(!sp){snprintf(info,sizeof(info),"Usage: /mcp add-http NAME URL [TOKEN]");add_message(a,UI_ROLE_ASSISTANT,info);}else{*sp=0;url=sp+1;sp2=strchr(url,' ');if(sp2){*sp2=0;tok=sp2+1;}if(vs_mcp_add_http(&a->ctx,p,url,tok)==0){snprintf(info,sizeof(info),"remote MCP saved: %s",p);add_message(a,UI_ROLE_ASSISTANT,info);}else{snprintf(info,sizeof(info),"MCP add failed.");add_message(a,UI_ROLE_ASSISTANT,info);}}}
+        else if(!strncmp(arg,"remove ",7)){if(a->worker_busy){snprintf(a->status,sizeof(a->status),"MCP servers cannot change while the agent is running");return;}if(vs_mcp_remove(&a->ctx,arg+7)==0){snprintf(info,sizeof(info),"MCP server removed: %s",arg+7);add_message(a,UI_ROLE_ASSISTANT,info);}else{snprintf(info,sizeof(info),"MCP server not found: %s",arg+7);add_message(a,UI_ROLE_ASSISTANT,info);}}
+        else{snprintf(info,sizeof(info),"Usage: /mcp list|refresh|tools|add-stdio NAME COMMAND|add-http NAME URL [TOKEN]|remove NAME");add_message(a,UI_ROLE_ASSISTANT,info);}
+        a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
+    }
     if(!strcmp(a->input,"/custom-commands list")){char *r=vs_custom_slash_list(&a->ctx.custom_slash,20);add_message(a,UI_ROLE_ASSISTANT,r?r:"No custom commands loaded.");free(r);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
     /* Custom .md commands from ~/.vibesolaris/commands (same rule as the
        TUI): built-ins take precedence, so /web and /subagent are excluded

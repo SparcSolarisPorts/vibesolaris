@@ -50,6 +50,7 @@ void vs_init(VSContext *ctx) {
     vs_workflow_init(&ctx->workflow);
     vs_todo_init(&ctx->todo);
     vs_permission_init(&ctx->permissions);
+    vs_permission_load_default(&ctx->permissions);
     vs_task_init(&ctx->tasks, NULL);
     vs_slash_init(&ctx->slashes, NULL);
     vs_hooks_init(&ctx->hooks, NULL);
@@ -355,7 +356,15 @@ void vs_history_clear(VSContext *ctx) {
     vs_usage_clear(ctx);
 }
 
-void vs_shutdown(VSContext *ctx) { if(!ctx)return;(void)vs_persist_settings(ctx);vs_mcp_shutdown(ctx);vs_trace_clear(ctx);vs_history_clear(ctx);vs_cache_clear(ctx);vs_computer_use_shutdown();vs_lsp_shutdown_all(ctx->lsp_servers,&ctx->lsp_server_count);vs_subagent_cache_clear(ctx); }
+void vs_shutdown(VSContext *ctx) { int i;if(!ctx)return;(void)vs_persist_settings(ctx);vs_mcp_shutdown(ctx);vs_trace_clear(ctx);vs_history_clear(ctx);vs_cache_clear(ctx);vs_computer_use_shutdown();vs_lsp_shutdown_all(ctx->lsp_servers,&ctx->lsp_server_count);vs_subagent_cache_clear(ctx);
+    /* Lifecycle fixes: these were previously never called, leaking the
+       background loop thread, the cross-session store, live monitors, and
+       every loaded skill on each shutdown. */
+    vs_loop_shutdown(ctx);
+    vs_cross_session_shutdown(&ctx->cross_session);
+    vs_monitor_kill_all();
+    for(i=0;i<ctx->skill_count;i++)vs_skill_free(&ctx->skills[i]);
+    ctx->skill_count=0; }
 
 int vs_write_file(const char *path, const char *text) {
     FILE *f=fopen(path,"wb"); size_t n=strlen(text);
