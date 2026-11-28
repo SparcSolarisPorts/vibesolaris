@@ -1222,6 +1222,7 @@ void vs_project_state_refresh(VSContext *ctx);
 void vs_project_state_sync(VSContext *ctx);
 void vs_project_state_log_turn(VSContext *ctx, const char *user, const char *answer, int rounds);
 char *vs_project_plans_list(const VSContext *ctx); /* caller frees */
+int  vs_project_plan_context_note(const VSContext *ctx, char *out, size_t cap); /* resume-time plan summary; 0 = note produced */
 char *vs_project_memory_prompt_fragment(const VSContext *ctx);
 void vs_init(VSContext *ctx);
 void vs_shutdown(VSContext *ctx);

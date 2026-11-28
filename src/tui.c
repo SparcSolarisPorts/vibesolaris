@@ -1002,6 +1002,21 @@ static char *tui_rest(char **cursor)
     char *p;if(!cursor||!*cursor)return NULL;p=*cursor;while(*p==' '||*p=='\t')p++;*cursor=p;return *p?p:NULL;
 }
 
+/* After a successful conversation restore, surface the most recent plan
+   (live .vibesolaris/plan.md, or the newest archive in plans/) as a context
+   note: both the user and the model see where the project left off.  The
+   note is added to the restored history with role "system" so it rides into
+   the first provider request without looking like a fresh user turn. */
+static void tui_resume_plan_note(VSContext *c)
+{
+    char note[2048];
+    if(!c)return;
+    if(vs_project_plan_context_note(c,note,sizeof(note))==0){
+        vs_history_add(c,"system",note);
+        cprintf(T_DIM "%s\n",note);
+    }
+}
+
 static void show_banner(const VSContext *c)
 {
     cprintf(T_BOLD T_CYAN,"VibeSolaris %s TUI\n",VS_VERSION);
@@ -1057,7 +1072,10 @@ int main(int argc, char **argv)
        previous session left off. */
     if(resume_mode){
         char cid[96];vs_conversation_id_for_cwd(c.cwd,cid,sizeof(cid));
-        if(vs_conversation_load(&c,cid)==0)cprintf(T_YELLOW,"Resumed this project's conversation (%d message(s)); history is preserved across exits.\n",c.history_count);
+        if(vs_conversation_load(&c,cid)==0){
+            cprintf(T_YELLOW,"Resumed this project's conversation (%d message(s)); history is preserved across exits.\n",c.history_count);
+            tui_resume_plan_note(&c);
+        }
         else cprintf(T_YELLOW,"No saved conversation for this project yet (%s); it is saved automatically as you work.\n",cid);
     }
     show_banner(&c);
@@ -1199,11 +1217,11 @@ int main(int argc, char **argv)
             char *l=vs_project_plans_list(&c);if(l){cprintf(T_BOLD T_BLUE,"Plans\n");printf("%s",l);free(l);}
         } else if (!strncmp(line, "/resume ", 8)) {
             const char *rid=line+8;
-            if(vs_conversation_load(&c,rid)==0)successf("resumed conversation %s (%d message(s))\n",rid,c.history_count);
+            if(vs_conversation_load(&c,rid)==0){successf("resumed conversation %s (%d message(s))\n",rid,c.history_count);tui_resume_plan_note(&c);}
             else errorf("no saved conversation named \"%s\" (see /conversations)\n",rid);
         } else if (!strcmp(line, "/resume")) {
             char cid[96];vs_conversation_id_for_cwd(c.cwd,cid,sizeof(cid));
-            if(vs_conversation_load(&c,cid)==0)successf("resumed this project's conversation (%d message(s))\n",c.history_count);
+            if(vs_conversation_load(&c,cid)==0){successf("resumed this project's conversation (%d message(s))\n",c.history_count);tui_resume_plan_note(&c);}
             else errorf("no saved conversation for this project (%s); it is saved automatically as you work\n",cid);
         } else if (!strcmp(line, "/history clear")) {
             vs_history_clear(&c);successf("conversation history cleared\n");

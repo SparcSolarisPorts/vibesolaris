@@ -38,7 +38,9 @@ static void make_plan(VSWorkflow *w,const char *title){
 }
 
 int main(void){
-    VSContext c;char path[768];char *body,*frag;
+    /* static, not stack: VSContext is ~6.7 MB and the macOS main-thread stack
+       is 8 MB — a stack copy overflows before the first check runs. */
+    static VSContext c;char path[768];char *body,*frag;
     snprintf(root,sizeof(root),"/tmp/vibesolaris-ps-%ld",(long)getpid());
     if(mkdir(root,0700)!=0)return 2;
     snprintf(vsdir,sizeof(vsdir),"%s/.vibesolaris",root);
@@ -171,6 +173,32 @@ int main(void){
      CHECK(l&&strstr(l,"[superseded]")&&strstr(l,"Second plan"),"plans list shows the superseded archive");
      CHECK(l&&strstr(l,"Third plan")&&strstr(l,"in progress"),"plans list shows the current plan and its progress");
      free(l);}
+
+    /* ---- resume-time plan context note ----
+       A live incomplete plan produces a note with progress and the pending
+       task titles; a fully-complete plan produces a wrap-up note; with no
+       plan.md at all the newest archive is used instead. */
+    {char note[2048];
+     CHECK(vs_project_plan_context_note(&c,note,sizeof(note))==0,"note is produced for the live in-progress plan");
+     CHECK(strstr(note,"Third plan")!=NULL,"note names the live plan");
+     CHECK(strstr(note,"0 of 2 tasks completed")!=NULL,"note reports task progress");
+     CHECK(strstr(note,"First task")!=NULL,"note lists a pending task title");
+     CHECK(strstr(note,"restored automatically")!=NULL,"note points at the automatic restore");}
+    {VSContext *cc=(VSContext*)calloc(1,sizeof(VSContext));char note[2048]; /* complete plan.md */
+     snprintf(path,sizeof(path),"%s/plan.md",vsdir);
+     write_text(path,"# VibeSolaris Plan\ntitle: Done plan\nrevision: 1\nstate: completed\n\ntasks:\n1|0|-|completed|t1\n");
+     ctx_in(cc);
+     CHECK(vs_project_plan_context_note(cc,note,sizeof(note))==0,"note is produced for a completed live plan");
+     CHECK(strstr(note,"Done plan")&&strstr(note,"1 of 1 tasks completed"),"completed-plan note reports completion");
+     CHECK(strstr(note,"build on it or start something new")!=NULL,"completed-plan note suggests next steps");
+     free(cc);}
+    {VSContext *cc=(VSContext*)calloc(1,sizeof(VSContext));char note[2048]; /* no plan.md: fall back to newest archive */
+     unlink(path);
+     ctx_in(cc);
+     CHECK(vs_project_plan_context_note(cc,note,sizeof(note))==0,"note falls back to the newest archive when plan.md is gone");
+     CHECK(strstr(note,"Most recent plan")!=NULL,"archive fallback says where the plan came from");
+     CHECK((strstr(note,"Second plan")!=NULL)||(strstr(note,"Third plan")!=NULL),"archive fallback names a real plan");
+     free(cc);}
 
     /* cleanup */
     {DIR *dp=opendir(path);struct dirent *de;

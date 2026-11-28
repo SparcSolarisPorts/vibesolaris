@@ -342,6 +342,95 @@ static void restore_plan(VSContext *c){
      vs_trace(c,"project-plan-restored",tb);}
 }
 
+/* Build a one-shot context note summarizing the most recent plan, for
+   injection into the conversation when a saved session is resumed.  Reads
+   the live .vibesolaris/plan.md first; when it is absent or fully complete
+   (nothing pending), falls back to the newest archive in plans/ so the
+   resumed session still knows what was last worked on.  Returns 0 and fills
+   `out` when a note was produced, -1 when there is no plan context at all. */
+int vs_project_plan_context_note(const VSContext *c,char *out,size_t cap){
+    char dir[VS_MAX_PATH],path[VS_MAX_PATH+64];
+    char title[VS_PLAN_TITLE_MAX];
+    int has_tasks=0,incomplete=0;
+    char *body;
+    size_t pos;
+    if(!c||!out||!cap)return -1;
+    out[0]=0;
+    if(project_dir(c,dir,sizeof(dir),0,0)!=0)return -1;
+    if(snprintf(path,sizeof(path),"%s/plan.md",dir)>=(int)sizeof(path))return -1;
+    body=read_file(path,64U*1024U);
+    if(body){
+        const char *q=body;int tasks_seen=0,total=0,done=0;
+        char pending[1024];size_t pl=0;
+        summarize_plan_file(body,title,sizeof(title),&has_tasks,&incomplete);
+        pending[0]=0;
+        /* Count tasks and collect pending titles in one pass. */
+        while(*q){
+            char line[1024];size_t ll=0;
+            while(q[0]&&q[0]!='\n'&&ll<sizeof(line)-1)line[ll++]=*q++;
+            line[ll]=0;if(q[0]=='\n')q++;
+            if(!strcmp(line,"tasks:")){tasks_seen=1;continue;}
+            if(!tasks_seen||!isdigit((unsigned char)line[0]))continue;
+            total++;
+            {const char *s=strchr(line,'|');
+             s=s?strchr(s+1,'|'):NULL;
+             s=s?strchr(s+1,'|'):NULL;
+             if(s&&strncmp(s+1,"completed|",10)==0)done++;
+             else if(s){
+                 /* pending task: append its title */
+                 const char *t=strchr(s+1,'|');
+                 size_t tl;
+                 if(t&&t[1]){
+                     if(pl&&pl<sizeof(pending)-3){pending[pl++]=';';pending[pl++]=' ';pending[pl]=0;}
+                     if(pl>=sizeof(pending)-1)break;
+                     tl=strcspn(t+1,"\r\n");
+                     if(tl>sizeof(pending)-pl-1)tl=sizeof(pending)-pl-1;
+                     memcpy(pending+pl,t+1,tl);pl+=tl;pending[pl]=0;
+                 }
+             }}
+        }
+        free(body);
+        if(has_tasks&&title[0]){
+            pos=snprintf(out,cap,"[Session resumed - plan context] Stored plan \"%s\" (%d of %d tasks completed",title,done,total);
+            if(incomplete&&pending[0]&&pos<cap)
+                pos+=snprintf(out+pos,cap-pos,"; still pending: %s",pending);
+            if(pos<cap)
+                pos+=snprintf(out+pos,cap-pos,"). %s",incomplete?
+                    "The stored plan is restored automatically when you send the next request.":
+                    "The plan is fully complete; ask the user whether to build on it or start something new.");
+            (void)pos;
+            return 0;
+        }
+    }
+    /* Fall back to the newest archive in plans/. */
+    if(snprintf(path,sizeof(path),"%s/plans",dir)>=(int)sizeof(path))return -1;
+    {DIR *dp;struct dirent *de;const char *best=NULL;
+     struct stat st;
+     char newest[VS_MAX_PATH+64];newest[0]=0;
+     if(stat(path,&st)==0&&S_ISDIR(st.st_mode)&&(dp=opendir(path))){
+         while((de=readdir(dp))){
+             if(de->d_name[0]=='.')continue;
+             if(!strstr(de->d_name,".md"))continue;
+             if(!best||strcmp(de->d_name,best)>0)best=de->d_name;
+         }
+         closedir(dp);
+         if(best)snprintf(newest,sizeof(newest),"%s/%s",path,best);
+     }
+     if(!newest[0])return -1;
+     {FILE *pf=fopen(newest,"r");char line[256],status[32]="archived",ftitle[128]="";
+      int in_hdr=0,dashes=0;
+      if(!pf)return -1;
+      while(fgets(line,sizeof(line),pf)&&dashes<2){
+          if(line[0]=='-'&&line[1]=='-'&&line[2]=='-'){dashes++;in_hdr=(dashes==1);continue;}
+          if(!in_hdr)continue;
+          if(!strncmp(line,"status: ",8)){snprintf(status,sizeof(status),"%s",line+8);status[strcspn(status,"\r\n")]=0;}
+          else if(!strncmp(line,"title: ",7)){snprintf(ftitle,sizeof(ftitle),"%s",line+7);ftitle[strcspn(ftitle,"\r\n")]=0;}
+      }
+      fclose(pf);
+      snprintf(out,cap,"[Session resumed - plan context] Most recent plan \"%s\" (%s, archived in .vibesolaris/plans/). No plan is pending; ask the user if they want to continue it or start something new.",ftitle[0]?ftitle:"(untitled)",status);
+      return 0;}}
+}
+
 void vs_project_state_refresh(VSContext *c){
     if(!c)return;
     load_memory(c);
