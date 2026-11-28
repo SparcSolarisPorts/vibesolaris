@@ -908,7 +908,7 @@ static void help(void)
     cprintf(T_CYAN,"  /diff [staged]                ");printf("preview staged changes\n");
     cprintf(T_CYAN,"  /commit [generate]            ");printf("generate and run git commit\n");
     cprintf(T_CYAN,"  /pr [BRANCH]                  ");printf("generate PR description\n");
-    cprintf(T_CYAN,"  /custom-commands list         ");printf("list custom slash commands from .md files\n");
+    cprintf(T_CYAN,"  /custom-commands list         ");printf("list custom slash commands from .md files (~/.vibesolaris/commands); type /NAME [args] to run one\n");
     cprintf(T_CYAN,"  /effort LEVEL                 ");printf("set effort: low, medium, high, xhigh, max, ultracode\n");
     cprintf(T_CYAN,"  /help                         ");printf("show this help\n");
     cprintf(T_CYAN,"  /quit                         ");printf("exit\n");
@@ -2256,6 +2256,11 @@ int main(int argc, char **argv)
                 /* Slash commands disabled: pass through to agent */
                 /* fall through to agent turn below */
             } else {
+                /* Custom .md commands from ~/.vibesolaris/commands take
+                   precedence over the unknown-command error (previously
+                   loaded at startup but never wired to the input path). */
+                char *cr=vs_custom_slash_try_line(&c.custom_slash,line);
+                if(cr){tui_print_bounded(cr,16U*1024U,64U*1024U);free(cr);continue;}
                 errorf("Unknown command: %s\n",line);cprintf(T_DIM,"Type /help to see available commands.\n");
             }
         } else if(line[0] == '!' && !c.slash_commands_disabled) {

@@ -259,6 +259,25 @@ VSCustomSlashCommand *vs_custom_slash_find(VSCustomSlashStore *store, const char
     return NULL;
 }
 
+/* Try a raw user input line ("/name args") against the custom command store.
+   Returns the executed command's output (caller frees), or NULL when the
+   line does not name a loaded custom command — so both UIs can offer custom
+   .md commands before falling back to their unknown-command handling. */
+char *vs_custom_slash_try_line(VSCustomSlashStore *store, const char *line)
+{
+    char name[VS_CUSTOM_SLASH_NAME_MAX + 8];
+    const char *sp;
+    size_t nl;
+    if (!store || !line || line[0] != '/') return NULL;
+    sp = strchr(line, ' ');
+    nl = sp ? (size_t)(sp - line) : strlen(line);
+    if (nl <= 1 || nl >= sizeof(name)) return NULL;
+    memcpy(name, line + 1, nl - 1);
+    name[nl - 1] = 0;
+    if (!vs_custom_slash_find(store, name)) return NULL;
+    return vs_custom_slash_execute(store, name, sp ? sp + 1 : "");
+}
+
 char *vs_custom_slash_execute(VSCustomSlashStore *store, const char *name, const char *args)
 {
     if (!store || !name) return NULL;

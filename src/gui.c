@@ -223,7 +223,8 @@ static const char *provider_labels[] = {
 
 static const char *gui_slash_commands[] = {
     "/web ", "/graph files", "/graph fields", "/trace", "/usage", "/help", "/clear",
-    "/mode auto", "/mode plan", "/mode manual", "/mode status", "/plan", "/plan accept", "/plan approve-action", "/plan reject", "/plan revise", "/subagent ", NULL
+    "/mode auto", "/mode plan", "/mode manual", "/mode status", "/plan", "/plan accept", "/plan approve-action", "/plan reject", "/plan revise", "/subagent ",
+    "/resume", "/conversations", "/plans", "/custom-commands list", NULL
 };
 
 
@@ -2217,8 +2218,22 @@ static void send_message(App *a)
         trace_summary(&a->ctx,info,sizeof(info));add_message(a,UI_ROLE_ASSISTANT,info);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
     }
     if(!strcmp(a->input,"/help")){
-        add_message(a,UI_ROLE_ASSISTANT,"Quick commands: /web QUERY searches online; /graph files opens the dependency graph; /graph fields opens the C/C++ struct-field graph; /usage shows token use; /trace summarizes recent activity; /clear starts a clean chat. Press Tab while typing / to complete. Ctrl+G opens the file graph and Ctrl+Shift+G opens the field graph.");
+        add_message(a,UI_ROLE_ASSISTANT,"Quick commands: /web QUERY searches online; /graph files opens the dependency graph; /graph fields opens the C/C++ struct-field graph; /usage shows token use; /trace summarizes recent activity; /clear starts a clean chat; /resume restores this project's saved conversation; /conversations lists saved conversations; /plans shows plan history; /custom-commands list lists custom .md commands from ~/.vibesolaris/commands (type /name to run one). Press Tab while typing / to complete. Ctrl+G opens the file graph and Ctrl+Shift+G opens the field graph.");
         a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
+    }
+    /* Conversation persistence, same semantics as the TUI /resume family. */
+    if(!strcmp(a->input,"/conversations")){char *l=vs_conversation_list(64);add_message(a,UI_ROLE_ASSISTANT,l?l:"(no saved conversations)");free(l);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
+    if(!strncmp(a->input,"/resume ",8)){const char *rid=a->input+8;if(vs_conversation_load(&a->ctx,rid)==0){char note[2048];snprintf(info,sizeof(info),"Resumed conversation %s (%d message(s)).",rid,a->ctx.history_count);add_message(a,UI_ROLE_ASSISTANT,info);if(vs_project_plan_context_note(&a->ctx,note,sizeof(note))==0){vs_history_add(&a->ctx,"system",note);add_message(a,UI_ROLE_ASSISTANT,note);}}else{snprintf(info,sizeof(info),"No saved conversation named \"%s\" (see /conversations).",rid);add_message(a,UI_ROLE_ASSISTANT,info);}a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
+    if(!strcmp(a->input,"/resume")){char cid[96];vs_conversation_id_for_cwd(a->ctx.cwd,cid,sizeof(cid));if(vs_conversation_load(&a->ctx,cid)==0){char note[2048];snprintf(info,sizeof(info),"Resumed this project's conversation (%d message(s)).",a->ctx.history_count);add_message(a,UI_ROLE_ASSISTANT,info);if(vs_project_plan_context_note(&a->ctx,note,sizeof(note))==0){vs_history_add(&a->ctx,"system",note);add_message(a,UI_ROLE_ASSISTANT,note);}}else{snprintf(info,sizeof(info),"No saved conversation for this project yet (%s); it is saved automatically as you work.",cid);add_message(a,UI_ROLE_ASSISTANT,info);}a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
+    if(!strcmp(a->input,"/plans")){char *l=vs_project_plans_list(&a->ctx);add_message(a,UI_ROLE_ASSISTANT,l?l:"No plan history.");free(l);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
+    if(!strcmp(a->input,"/custom-commands list")){char *r=vs_custom_slash_list(&a->ctx.custom_slash,20);add_message(a,UI_ROLE_ASSISTANT,r?r:"No custom commands loaded.");free(r);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
+    /* Custom .md commands from ~/.vibesolaris/commands (same rule as the
+       TUI): built-ins take precedence, so /web and /subagent are excluded
+       here; a matched custom command runs locally with $ARGUMENTS
+       substitution. */
+    if(a->input[0]=='/'&&strncmp(a->input,"/subagent ",10)&&strncmp(a->input,"/web ",5)){
+        char *cr=vs_custom_slash_try_line(&a->ctx.custom_slash,a->input);
+        if(cr){add_message(a,UI_ROLE_ASSISTANT,cr);free(cr);a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;}
     }
 
     if(a->worker_pipe[0]<0||a->worker_pipe[1]<0){snprintf(a->status,sizeof(a->status),"Background worker pipe is unavailable");return;}
@@ -2228,6 +2243,16 @@ static void send_message(App *a)
         if(!worker_prompt){free(usercopy);return;}
         snprintf(worker_prompt,z,"Search the web for the following request. Use web_search first, web_fetch only on relevant result pages, then give a concise sourced answer. Request: %s",a->input+5);
     }else if(!strncmp(a->input,"/subagent ",10)&&a->input[10]){worker_prompt=vs_subagent_request_prompt(a->input+10);}
+    else if(a->input[0]=='/'){
+        /* Unknown slash commands are rejected like the TUI instead of being
+           forwarded to the model as a prompt (which burned a provider round
+           and confused the model).  Only reachable for inputs that matched
+           no built-in, no custom .md command, /web, or /subagent above. */
+        free(usercopy);
+        snprintf(info,sizeof(info),"Unknown command: %s — type /help to see available commands.",a->input);
+        add_message(a,UI_ROLE_ASSISTANT,info);
+        a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);return;
+    }
     else worker_prompt=ui_dup(a->input);
     if(!worker_prompt){free(usercopy);return;}
     vs_cancel_clear(&a->ctx);

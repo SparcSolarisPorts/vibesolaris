@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int tests = 0;
 static int passed = 0;
@@ -146,6 +147,43 @@ static void test_custom_slash(void) {
     result = vs_custom_slash_list(NULL, 10);
     check(result != NULL, "list with NULL returns non-NULL");
     if (result) free(result);
+
+    /* try_line: NULL/empty/unknown inputs return NULL so callers fall back
+       to their unknown-command handling. */
+    check(vs_custom_slash_try_line(NULL, "/test") == NULL, "try_line NULL store returns NULL");
+    check(vs_custom_slash_try_line(&store, NULL) == NULL, "try_line NULL line returns NULL");
+    check(vs_custom_slash_try_line(&store, "") == NULL, "try_line empty line returns NULL");
+    check(vs_custom_slash_try_line(&store, "no-slash") == NULL, "try_line without slash returns NULL");
+    check(vs_custom_slash_try_line(&store, "/unknowncmd") == NULL, "try_line unknown command returns NULL");
+    check(vs_custom_slash_try_line(&store, "/unknowncmd arg1") == NULL, "try_line unknown command with args returns NULL");
+
+    /* try_line against a real command: build a store from a temp dir. */
+    {
+        char tmpdir[] = "/tmp/vs-cmdtest-XXXXXX";
+        char mdpath[1024];
+        FILE *f;
+        if (mkdtemp(tmpdir)) {
+            snprintf(mdpath, sizeof(mdpath), "%s/greet.md", tmpdir);
+            f = fopen(mdpath, "w");
+            if (f) {
+                fputs("# Greet\n\nSay hello to $ARGUMENTS\n", f);
+                fclose(f);
+            }
+            vs_custom_slash_init(&store, tmpdir);
+            check(vs_custom_slash_load_dir(&store) == 1, "try_line fixture loads one command");
+
+            result = vs_custom_slash_try_line(&store, "/greet");
+            check(result != NULL, "try_line finds command without args");
+            if (result) { check(strstr(result, "greet") != NULL, "try_line result mentions command"); free(result); }
+
+            result = vs_custom_slash_try_line(&store, "/greet world");
+            check(result != NULL, "try_line finds command with args");
+            if (result) { check(strstr(result, "world") != NULL, "try_line substitutes $ARGUMENTS"); free(result); }
+
+            unlink(mdpath);
+            rmdir(tmpdir);
+        }
+    }
 }
 
 /* ========================================================================

@@ -1782,6 +1782,7 @@ void vs_custom_slash_init(VSCustomSlashStore *store, const char *dir);
 int  vs_custom_slash_load_dir(VSCustomSlashStore *store);
 VSCustomSlashCommand *vs_custom_slash_find(VSCustomSlashStore *store, const char *name);
 char *vs_custom_slash_execute(VSCustomSlashStore *store, const char *name, const char *args);
+char *vs_custom_slash_try_line(VSCustomSlashStore *store, const char *line); /* NULL when line is not a loaded custom command; caller frees result */
 char *vs_custom_slash_list(VSCustomSlashStore *store, int max_lines);
 
 /* ---- Phase 9: Markdown table rendering ---- */
