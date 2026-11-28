@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Unlicense */
 #include "vibesolaris.h"
+#include "stream_sanitize.h"
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
@@ -47,7 +48,41 @@ typedef struct {
     int trace_tools;
     int trace_mcps;
     int trace_errors;
+    /* Incremental [[...]] protocol-block stripper state for streamed text. */
+    VSProtocolStrip strip;
 } UIMessage;
+
+/* Append raw bytes to a message's text (no NUL requirement on input). */
+static int append_trace_bytes(UIMessage *m, const char *data, size_t len)
+{
+    size_t need, cap; char *n;
+    if (!m || (!data && len)) return -1;
+    if (!len) return 0;
+    need = m->text_len + len + 1;
+    if (need > m->text_cap) {
+        cap = m->text_cap ? m->text_cap : 1024;
+        while (cap < need) { if (cap > ((size_t)-1) / 2) return -1; cap *= 2; }
+        n = (char *)realloc(m->text, cap);
+        if (!n) return -1;
+        m->text = n; m->text_cap = cap;
+    }
+    memcpy(m->text + m->text_len, data, len);
+    m->text_len += len; m->text[m->text_len] = 0; m->layout_valid = 0;
+    return 0;
+}
+
+static void stream_emit(void *ud, const char *data, size_t len)
+{
+    (void)append_trace_bytes((UIMessage *)ud, data, len);
+}
+
+/* Append streamed text with [[...]] protocol blocks removed (shared
+   incremental stripper handles blocks split across deltas). */
+static void append_stream_sanitized(UIMessage *m, const char *data, size_t len)
+{
+    if (!m || !data) return;
+    vs_protocol_strip_feed(&m->strip, data, len, stream_emit, m);
+}
 
 typedef struct {
     int type; /* 1 trace, 2 done, 3 response delta */
@@ -967,10 +1002,13 @@ static int md_compute_rows(App *a, const VSMDLine *ln, int maxw, int lineh, MDRo
         const char *t = run->text;
         int len = run->len, i = 0;
         while (i < len) {
-            int j = i, ww, sp;
+            /* Each slice covers the word plus its single trailing space, so
+               inter-word spaces actually render.  On wrap the space stays on
+               the previous row and the new row starts at the word. */
+            int j = i, se, ww;
             while (j < len && t[j] != ' ' && t[j] != '\t') j++;
-            sp = (j < len) ? 1 : 0;
-            ww = text_width_n(a, f, t + i, (size_t)(j - i));
+            se = (j < len) ? j + 1 : j;
+            ww = text_width_n(a, f, t + i, (size_t)(se - i));
             if (started && curw > 0 && curw + ww > maxw) {
                 n++;
                 if (n >= cap) { n = cap; goto done; }
@@ -979,30 +1017,29 @@ static int md_compute_rows(App *a, const VSMDLine *ln, int maxw, int lineh, MDRo
                 row->h = rh;
                 if (ln->kind == VS_MD_LINE_QUOTE) row->xoff = ln->level * 12;
                 curw = 0; started = 0;
-                i = j + sp;
+                i = j;
                 continue;
             }
             if (row->count > 0) {
                 MDSlice *last = &row->slices[row->count - 1];
                 if (last->run == run && last->off + last->len == i) {
-                    last->len = j - last->off;
+                    last->len = se - last->off;
                 } else if (row->count < GUI_MD_MAX_SLICES) {
                     row->slices[row->count].run = run;
                     row->slices[row->count].off = i;
-                    row->slices[row->count].len = j - i;
+                    row->slices[row->count].len = se - i;
                     row->count++;
                 }
             } else {
                 row->slices[0].run = run;
                 row->slices[0].off = i;
-                row->slices[0].len = j - i;
+                row->slices[0].len = se - i;
                 row->count = 1;
                 row->raw_start = run->raw_off + i;
             }
-            if (started) curw += text_width_n(a, f, " ", 1);
             curw += ww;
             started = 1;
-            i = j + sp;
+            i = se;
         }
     }
 done:
@@ -1210,7 +1247,7 @@ static void trace_summary(const VSContext *c, char *out, size_t cap)
 {
     int i, models, tools, mcps, errors; unsigned long steps;
     models=tools=mcps=errors=0;if(!out||cap==0)return;if(!c){snprintf(out,cap,"Activity");return;}
-    for(i=0;i<c->trace_count;i++){const char *k=c->trace[i].kind;if(!strcmp(k,"model-request"))models++;else if(!strcmp(k,"tool-read")||!strcmp(k,"tool-run")||!strcmp(k,"tool-write")||!strcmp(k,"tool-image"))tools++;else if(!strcmp(k,"mcp-call"))mcps++;if(strstr(k,"error"))errors++;}
+    for(i=0;i<c->trace_count;i++){const char *k=c->trace[i].kind;if(!strcmp(k,"model-request"))models++;else if(!strcmp(k,"tool-read")||!strcmp(k,"tool-run")||!strcmp(k,"tool-write")||!strcmp(k,"tool-image")||!strcmp(k,"tool-output")||!strcmp(k,"tool-batch"))tools++;else if(!strcmp(k,"mcp-call"))mcps++;if(strstr(k,"error"))errors++;}
     steps=(unsigned long)c->trace_count+c->trace_dropped;
     if(errors>0)snprintf(out,cap,"Activity  |  %lu steps  |  %d model  |  %d tool  |  %d MCP  |  %d error%s",steps,models,tools,mcps,errors,errors==1?"":"s");
     else snprintf(out,cap,"Activity  |  %lu steps  |  %d model  |  %d tool  |  %d MCP",steps,models,tools,mcps);
@@ -1225,7 +1262,7 @@ static void trace_summary_message(UIMessage *m)
 
 static int begin_trace_message(App *a)
 {
-    UIMessage *m;add_message(a,UI_ROLE_TRACE,"");if(a->message_count<=0)return -1;m=&a->messages[a->message_count-1];m->collapsed=1;snprintf(m->summary,sizeof(m->summary),"Activity  |  starting...");return a->message_count-1;
+    UIMessage *m;add_message(a,UI_ROLE_TRACE,"");if(a->message_count<=0)return -1;m=&a->messages[a->message_count-1];m->collapsed=0;snprintf(m->summary,sizeof(m->summary),"Activity  |  starting...");return a->message_count-1;
 }
 
 static int append_trace_text(UIMessage *m,const char *text)
@@ -1279,7 +1316,7 @@ static void apply_worker_trace(App *a,const UIWorkerEvent *ev)
     if(a->live_trace_message<0||a->live_trace_message>=a->message_count)return;
     m=&a->messages[a->live_trace_message];
     snprintf(prefix,sizeof(prefix),"%d. [%s] ",ev->step,k[0]?k:"activity");(void)append_trace_text(m,prefix);(void)append_trace_text(m,d);(void)append_trace_text(m,"\n");
-    m->trace_steps=(unsigned long)ev->step;if(!strcmp(k,"model-request"))m->trace_models++;else if(!strcmp(k,"tool-read")||!strcmp(k,"tool-run")||!strcmp(k,"tool-write")||!strcmp(k,"tool-image"))m->trace_tools++;else if(!strcmp(k,"mcp-call"))m->trace_mcps++;if(strstr(k,"error"))m->trace_errors++;
+    m->trace_steps=(unsigned long)ev->step;if(!strcmp(k,"model-request"))m->trace_models++;else if(!strcmp(k,"tool-read")||!strcmp(k,"tool-run")||!strcmp(k,"tool-write")||!strcmp(k,"tool-image")||!strcmp(k,"tool-output")||!strcmp(k,"tool-batch"))m->trace_tools++;else if(!strcmp(k,"mcp-call"))m->trace_mcps++;if(strstr(k,"error"))m->trace_errors++;
     trace_summary_message(m);snprintf(a->status,sizeof(a->status),"Activity %d: [%s] %.380s",ev->step,k[0]?k:"activity",d);a->auto_scroll=1;
 }
 
@@ -1293,7 +1330,7 @@ static void finish_worker(App *a)
     vs_set_trace_callback(&a->ctx,NULL,NULL);
     vs_set_stream_callback(&a->ctx,NULL,NULL);
     a->live_trace_message=-1;
-    if(a->live_response_message>=0&&a->live_response_message<a->message_count){UIMessage *m=&a->messages[a->live_response_message];free(m->text);m->text=ui_dup(reply?reply:"The provider did not return a response.");m->text_len=m->text?strlen(m->text):0;m->text_cap=m->text_len+1;m->layout_valid=0;}else add_message(a,UI_ROLE_ASSISTANT,reply?reply:"The provider did not return a response.");
+    {char *clean=vs_protocol_strip(reply?reply:"The provider did not return a response.");if(!clean)clean=ui_dup("");if(a->live_response_message>=0&&a->live_response_message<a->message_count){UIMessage *m=&a->messages[a->live_response_message];free(m->text);m->text=ui_dup(clean);m->text_len=m->text?strlen(m->text):0;m->text_cap=m->text_len+1;m->layout_valid=0;vs_protocol_strip_init(&m->strip);}else add_message(a,UI_ROLE_ASSISTANT,clean);free(clean);}
     a->live_response_message=-1;a->pending_plan_choice=a->ctx.workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT;a->pending_question_choice=a->ctx.pending_question&&a->ctx.question_option_count>0;a->question_selected=0;a->question_revision=a->ctx.pending_question_revision;free(reply);free(a->worker_user);a->worker_user=NULL;
     vs_clear_attachments(&a->ctx);a->worker_busy=0;vs_cancel_clear(&a->ctx);a->status[0]=0;a->auto_scroll=1;
 }
@@ -1301,7 +1338,7 @@ static void finish_worker(App *a)
 static void process_worker_pipe(App *a)
 {
     UIWorkerEvent ev;ssize_t n;size_t got;
-    for(;;){got=0;memset(&ev,0,sizeof(ev));while(got<sizeof(ev)){n=read(a->worker_pipe[0],((char*)&ev)+got,sizeof(ev)-got);if(n<0){if(errno==EINTR)continue;if(errno==EAGAIN||errno==EWOULDBLOCK)return;return;}if(n==0)return;got+=(size_t)n;}if(ev.type==1){vs_trace_phase(ev.kind,ev.detail,a->busy_label,sizeof(a->busy_label));apply_worker_trace(a,&ev);free(ev.kind);free(ev.detail);}else if(ev.type==3){if(a->live_response_message<0){add_message(a,UI_ROLE_ASSISTANT,"");a->live_response_message=a->message_count-1;}if(a->live_response_message>=0&&a->live_response_message<a->message_count){append_trace_text(&a->messages[a->live_response_message],ev.detail?ev.detail:"");a->auto_scroll=1;}free(ev.detail);}else if(ev.type==2){finish_worker(a);return;}if(a->worker_pipe[0]<0)return;}
+    for(;;){got=0;memset(&ev,0,sizeof(ev));while(got<sizeof(ev)){n=read(a->worker_pipe[0],((char*)&ev)+got,sizeof(ev)-got);if(n<0){if(errno==EINTR)continue;if(errno==EAGAIN||errno==EWOULDBLOCK)return;return;}if(n==0)return;got+=(size_t)n;}if(ev.type==1){vs_trace_phase(ev.kind,ev.detail,a->busy_label,sizeof(a->busy_label));apply_worker_trace(a,&ev);free(ev.kind);free(ev.detail);}else if(ev.type==3){if(a->live_response_message<0){add_message(a,UI_ROLE_ASSISTANT,"");a->live_response_message=a->message_count-1;}if(a->live_response_message>=0&&a->live_response_message<a->message_count){append_stream_sanitized(&a->messages[a->live_response_message],ev.detail?ev.detail:"",ev.detail?strlen(ev.detail):0);a->auto_scroll=1;}free(ev.detail);}else if(ev.type==2){finish_worker(a);return;}if(a->worker_pipe[0]<0)return;}
 }
 
 static void remove_attachment(App *a, int idx)
