@@ -24,14 +24,15 @@ Project documentation and user-facing text use **British English** (`colour`, `b
 7. [Using the TUI](#using-the-tui)
 8. [Files, commands, and AGENT.MD](#files-commands-and-agentmd)
 9. [MCP](#mcp)
-10. [Activity trace](#activity-trace)
-11. [Caching](#caching)
-12. [Encrypted configuration](#encrypted-configuration)
-13. [OAuth](#oauth)
-14. [Build/package output](#buildpackage-output)
-15. [Troubleshooting](#troubleshooting)
-16. [Security](#security)
-17. [Licence](#licence)
+10. [Skills](#skills)
+11. [Activity trace](#activity-trace)
+12. [Caching](#caching)
+13. [Encrypted configuration](#encrypted-configuration)
+14. [OAuth](#oauth)
+15. [Build/package output](#buildpackage-output)
+16. [Troubleshooting](#troubleshooting)
+17. [Security](#security)
+18. [Licence](#licence)
 
 ## Quick start
 
@@ -624,6 +625,24 @@ Cache/history:
 /history clear
 ```
 
+### Continuing a conversation
+
+Conversation history is saved automatically at the end of every agent turn — one file per project, under `~/.vibesolaris/conversations/<id>.jsonl`, where `<id>` is derived from the working-directory name plus a hash of its full path. Closing the program loses nothing: start from the same directory and continue where you left off.
+
+```sh
+./vibesolaris --resume       # or -c / --continue: restore this project's conversation
+```
+
+Inside the TUI:
+
+```text
+/resume            restore this project's saved conversation
+/resume ID         restore a specific saved conversation
+/conversations     list all saved conversations (IDs are shown without .jsonl)
+```
+
+`/resume` restores the message history, the ephemeral agent-turn context, and the last checkpoint, so long autonomous tasks picked up with `--resume` keep their working state. Messages, checkpoints and agent context round-trip through properly escaped JSON — quotes, newlines, tabs, backslashes and non-ASCII text survive the save/load cycle.
+
 Encrypted config:
 
 ```text
@@ -801,7 +820,48 @@ Remove one:
 
 MCP definitions and remote bearer tokens are included in the encrypted autosaved configuration.
 
+### Adding MCP servers via the config file
+
+Servers can also be declared directly in the autosaved configuration (`~/.vibesolaris/config.enc`, managed with `/globalconfig save|load`) instead of the TUI commands. Use one `mcp_count` line followed by one block of fields per server, indexed from 0:
+
+```text
+mcp_count=2
+mcp_0_name=files
+mcp_0_transport=stdio
+mcp_0_target=python3 /opt/mcp/files_server.py
+mcp_0_enabled=1
+mcp_1_name=search
+mcp_1_transport=http
+mcp_1_target=https://mcp.example.com/mcp
+mcp_1_auth=YOUR_TOKEN
+mcp_1_enabled=1
+```
+
+- `transport` is `stdio` for local commands (anything else is treated as `stdio`) or `http` for remote Streamable HTTP servers.
+- `target` is the full command line for `stdio` servers, or the URL for `http` servers.
+- `auth` is the bearer token for `http` servers; omit it for unauthenticated endpoints.
+- `enabled` is `1` or `0`; disabled servers stay configured but are not connected.
+
+After editing, load the file with `/globalconfig load` or restart; `/mcp list` should show the new servers.
+
 See `MCP.md` for transport/protocol details.
+
+## Skills
+
+Skills are reusable prompt-procedure files the agent can load mid-task — the same pattern as Claude Code's `SKILL.md`. A skill is a directory under `~/.vibesolaris/skills/<name>/` containing a `SKILL.md` file whose body is the procedure text (Markdown, plain instructions, anything prompt-shaped):
+
+```text
+~/.vibesolaris/skills/pdf-report/SKILL.md
+```
+
+The skill's name is the directory (or file) name — `~/.vibesolaris/skills/pdf-report/SKILL.md` becomes `pdf-report`. An optional YAML front-matter block at the top of the file is skipped on load and is only scanned for one hint: `mode: fork` marks the skill as invoke-on-demand instead of the default. In the default mode the skill body is injected inline into the system prompt at startup; in `fork` mode it is loaded only when the agent invokes it. In both cases the agent calls one with the `skill` tool (`[[VS_TOOL skill name="pdf-report" input="..."]]`) and receives the skill body as the tool result. Manage them from the TUI:
+
+```text
+/skills            list loaded skills and their descriptions
+/skills list       same, explicitly
+```
+
+To add a skill, create the directory and `SKILL.md`, then restart or run `/skills list` to confirm it was picked up.
 
 ## Activity trace
 

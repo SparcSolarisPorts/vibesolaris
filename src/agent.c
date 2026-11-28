@@ -1292,5 +1292,8 @@ char *vs_agent_turn(VSContext *c,const char *user){
        entry to the per-day session log so the project remembers this turn. */
     vs_project_state_sync(c);
     vs_project_state_log_turn(c,original,ans,round);
+    /* Persist the user-visible history per project so `vibesolaris --resume`
+       (or /resume) can continue this conversation after the process exits. */
+    if(!c->subagent_depth){char cid[96];vs_conversation_id_for_cwd(c->cwd,cid,sizeof(cid));vs_conversation_save(c,cid);}
     free(original);return ans;
 }

@@ -1596,6 +1596,7 @@ int  vs_conversation_save(VSContext *ctx, const char *id);
 int  vs_conversation_load(VSContext *ctx, const char *id);
 char *vs_conversation_list(int max_lines);
 int  vs_conversation_delete(const char *id);
+void vs_conversation_id_for_cwd(const char *cwd, char *out, size_t cap);
 
 /* ---- Image display (continued) ---- */
 void vs_display_image(const char *base64_data, size_t base64_len, const char *description);

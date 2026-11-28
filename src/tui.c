@@ -825,6 +825,8 @@ static void help(void)
     cprintf(T_CYAN,"  /graph files|fields [PATH]    ");printf("inspect project relationships; add dot MODE PATH OUT.dot to export\n");
     cprintf(T_CYAN,"  /cache on|off|status|clear\n");
     cprintf(T_CYAN,"  /history status|clear\n");
+    cprintf(T_CYAN,"  /resume [ID]                  ");printf("continue a saved conversation (default: this project); start with -c/--resume/--continue\n");
+    cprintf(T_CYAN,"  /conversations                ");printf("list saved conversations (one per project, auto-saved each turn)\n");
     cprintf(T_CYAN,"  /hooks list|add [pre|post] PATTERN CMD|remove INDEX|clear\n");
     cprintf(T_CYAN,"  /slash list|add NAME CMD|remove NAME|clear\n");
     cprintf(T_DIM,"  Custom slash commands may use $ARGS in their command template.\n");
@@ -1025,7 +1027,7 @@ int main(int argc, char **argv)
         else if(!strcmp(argv[i],"--help")){colour_refresh();help();return 0;}
         else if(!strcmp(argv[i],"--json")){c.json_output_mode=1;}
         else if(!strcmp(argv[i],"--disable-slash-commands")){c.slash_commands_disabled=1;}
-        else if(!strcmp(argv[i],"--resume")){resume_mode=1;}
+        else if(!strcmp(argv[i],"--resume")||!strcmp(argv[i],"--continue")||!strcmp(argv[i],"-c")){resume_mode=1;}
         else if(!strncmp(argv[i],"--worktree=",11)){
             worktree_path=argv[i]+11;
         } else if(i+1<argc && !strcmp(argv[i],"--worktree")){
@@ -1048,9 +1050,14 @@ int main(int argc, char **argv)
     vs_init(&c);
     vs_tui_stream_init(&tui_stream);
     if (config_path) vs_load_config(&c, config_path);
-    /* Resume mode: load previous conversation if available */
+    /* Resume mode: continue this project's last conversation.  Every agent
+       turn auto-saves the user-visible history under ~/.vibesolaris/
+       conversations/<project-id>.jsonl, so --resume / -c picks up where the
+       previous session left off. */
     if(resume_mode){
-        cprintf(T_YELLOW,"Resume mode: will continue previous conversation context.\n");
+        char cid[96];vs_conversation_id_for_cwd(c.cwd,cid,sizeof(cid));
+        if(vs_conversation_load(&c,cid)==0)cprintf(T_YELLOW,"Resumed this project's conversation (%d message(s)); history is preserved across exits.\n",c.history_count);
+        else cprintf(T_YELLOW,"No saved conversation for this project yet (%s); it is saved automatically as you work.\n",cid);
     }
     show_banner(&c);
     /* Show worktree info if active */
@@ -1185,6 +1192,16 @@ int main(int argc, char **argv)
             c.native_tools_enabled=0;(void)vs_persist_settings(&c);warnf("native tools disabled (kill switch; text-marker protocol only)\n");
         } else if (!strcmp(line, "/native_tools") || !strcmp(line, "/native_tools status")) {
             printf("native_tools=%s (native tools array sent to custom gateways: %s)\n",c.native_tools_enabled?"on":"off",c.native_tools_enabled?"on":"off");
+        } else if (!strcmp(line, "/conversations")) {
+            char *l=vs_conversation_list(64);if(l){printf("%s",l);free(l);}
+        } else if (!strncmp(line, "/resume ", 8)) {
+            const char *rid=line+8;
+            if(vs_conversation_load(&c,rid)==0)successf("resumed conversation %s (%d message(s))\n",rid,c.history_count);
+            else errorf("no saved conversation named \"%s\" (see /conversations)\n",rid);
+        } else if (!strcmp(line, "/resume")) {
+            char cid[96];vs_conversation_id_for_cwd(c.cwd,cid,sizeof(cid));
+            if(vs_conversation_load(&c,cid)==0)successf("resumed this project's conversation (%d message(s))\n",c.history_count);
+            else errorf("no saved conversation for this project (%s); it is saved automatically as you work\n",cid);
         } else if (!strcmp(line, "/history clear")) {
             vs_history_clear(&c);successf("conversation history cleared\n");
         } else if (!strcmp(line, "/history") || !strcmp(line, "/history status")) {

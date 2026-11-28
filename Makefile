@@ -17,7 +17,7 @@ X11_LIBS = -lX11 -lXtst
 CU_X11_DEFS = -DHAVE_X11 -I/usr/openwin/include
 THREAD_LIBS = -pthread
 
-CORE = src/util.o src/http.o src/web.o src/graph.o src/config.o src/secure_config.o src/sha256.o src/oauth.o src/mcp.o src/provider.o src/agent.o src/subagent.o src/workflow.o src/coordinator.o src/tool_executor.o src/skill.o src/memory.o src/todo.o src/edit.o src/glob.o src/grep.o src/notebook.o src/monitor.o src/multi_edit.o src/lsp.o src/permission.o src/task.o src/slash.o src/tool_search.o src/hooks.o src/checkpoint.o src/auto_mode.o src/agent_team.o src/plugin.o src/code_review.o src/init_cmd.o src/keybindings.o src/settings.o src/project_index.o src/tui_theme.o src/tui_suggestions.o src/tui_editor.o src/reasoning.o src/rewind.o src/loop.o src/workflow_engine.o src/cross_session.o src/phase9.o src/project_state.o
+CORE = src/util.o src/http.o src/web.o src/graph.o src/config.o src/secure_config.o src/sha256.o src/oauth.o src/mcp.o src/provider.o src/agent.o src/subagent.o src/workflow.o src/coordinator.o src/tool_executor.o src/skill.o src/memory.o src/todo.o src/edit.o src/glob.o src/grep.o src/notebook.o src/monitor.o src/multi_edit.o src/lsp.o src/permission.o src/task.o src/slash.o src/tool_search.o src/hooks.o src/checkpoint.o src/auto_mode.o src/agent_team.o src/plugin.o src/code_review.o src/init_cmd.o src/keybindings.o src/settings.o src/project_index.o src/tui_theme.o src/tui_suggestions.o src/tui_editor.o src/reasoning.o src/rewind.o src/loop.o src/workflow_engine.o src/cross_session.o src/phase9.o src/project_state.o src/conversation.o
 
 all: vibesolaris vibesolaris-gui
 
@@ -71,6 +71,9 @@ src/workflow.o: src/workflow.c include/vibesolaris.h
 
 src/project_state.o: src/project_state.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/project_state.c -o src/project_state.o
+
+src/conversation.o: src/conversation.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/conversation.c -o src/conversation.o
 
 src/tui.o: src/tui.c src/tui_stream.h include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/tui.c -o src/tui.o
@@ -206,7 +209,7 @@ src/computer_use_cocoa.o: src/computer_use_cocoa.c include/vibesolaris.h
 clean:
 	rm -f *.o src/*.o vibesolaris vibesolaris-gui
 
-AGENT_SRCS = src/agent.c src/subagent.c src/workflow.c src/project_state.c src/todo.c src/edit.c src/glob.c src/grep.c src/notebook.c src/monitor.c src/multi_edit.c src/lsp.c src/permission.c src/task.c src/slash.c src/tool_search.c src/hooks.c src/skill.c src/coordinator.c src/tool_executor.c src/computer_use.c src/checkpoint.c src/auto_mode.c src/agent_team.c src/plugin.c src/code_review.c src/init_cmd.c src/keybindings.c src/computer_use_wayland.c src/computer_use_cocoa.c src/tui_theme.c src/tui_suggestions.c src/tui_editor.c src/reasoning.c
+AGENT_SRCS = src/agent.c src/subagent.c src/workflow.c src/project_state.c src/conversation.c src/todo.c src/edit.c src/glob.c src/grep.c src/notebook.c src/monitor.c src/multi_edit.c src/lsp.c src/permission.c src/task.c src/slash.c src/tool_search.c src/hooks.c src/skill.c src/coordinator.c src/tool_executor.c src/computer_use.c src/checkpoint.c src/auto_mode.c src/agent_team.c src/plugin.c src/code_review.c src/init_cmd.c src/keybindings.c src/computer_use_wayland.c src/computer_use_cocoa.c src/tui_theme.c src/tui_suggestions.c src/tui_editor.c src/reasoning.c
 AGENT_MCP_STUB = tests/mcp_stub.c
 test-agent:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_lifecycle_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-lifecycle-test
@@ -245,6 +248,10 @@ test-workflow:
 test-project-state:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/project_state_test.c src/project_state.c src/workflow.c -o /tmp/vibesolaris-project-state-test
 	/tmp/vibesolaris-project-state-test
+
+test-conversation:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/conversation_test.c src/conversation.c -o /tmp/vibesolaris-conversation-test
+	/tmp/vibesolaris-conversation-test
 
 test-claude-oauth:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/oauth_claude_test.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-oauth-claude-test
@@ -446,7 +453,7 @@ test-phase9:
 	/tmp/vibesolaris-phase9-test
 
 # No X11, libcurl or libcrypto link dependencies.
-test-basic: test-keybindings test-provider-stream test-tui-stream test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state
+test-basic: test-keybindings test-provider-stream test-tui-stream test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation
 
 # No X11, but these targets link libcurl and libcrypto.
 test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-subagent test-workflow test-claude-oauth test-provider-cache
