@@ -1791,6 +1791,47 @@ char *vs_custom_slash_list(VSCustomSlashStore *store, int max_lines);
 int  vs_table_parse(const char *text, VSTable *table);
 char *vs_table_render(const VSTable *table, int width);
 
+/* ---- Markdown layout (src/markdown.c) ----
+ * UI-agnostic markdown parser: converts raw message text into display lines
+ * with styled runs. Run text always points contiguously into the source, and
+ * raw_off maps each displayed byte back to its source offset, so UIs can keep
+ * selection/hit-testing on the original text. */
+#define VS_MD_LINE_TEXT    0
+#define VS_MD_LINE_CODE    1
+#define VS_MD_LINE_HEADING 2
+#define VS_MD_LINE_HR      3
+#define VS_MD_LINE_QUOTE   4
+#define VS_MD_LINE_LIST    5
+
+#define VS_MD_RUN_PLAIN  0
+#define VS_MD_RUN_BOLD   1
+#define VS_MD_RUN_CODE   2
+#define VS_MD_RUN_ITALIC 3
+
+#define VS_MD_MAX_RUNS_PER_LINE 24
+
+typedef struct {
+    int style;        /* VS_MD_RUN_* */
+    const char *text; /* display text, contiguous within the source string */
+    int len;          /* display length in bytes */
+    int raw_off;      /* source offset of the first displayed byte */
+} VSMDRun;
+
+typedef struct {
+    VSMDRun runs[VS_MD_MAX_RUNS_PER_LINE];
+    int run_count;
+    int kind;         /* VS_MD_LINE_* */
+    int level;        /* heading level (1-6) or quote depth */
+    int indent;       /* list nesting depth in steps */
+    int ordered;      /* list: 1 = numbered item */
+    int number;       /* list: item number (ordered) */
+    int blank_before; /* the source had a blank line before this one */
+    char tag[16];     /* code fence language, first line of a block only */
+} VSMDLine;
+
+int  vs_markdown_layout(const char *text, VSMDLine *out, int max_lines);
+void vs_markdown_print(const char *text, int colour);
+
 /* ---- Phase 9: @-mention context resolution ---- */
 int  vs_mention_parse(const char *text, VSMention *mentions, int max_mentions);
 char *vs_mention_resolve(VSContext *ctx, const char *mention_text, int type);

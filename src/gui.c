@@ -863,6 +863,324 @@ static const char *base_name(const char *path)
     return p ? p + 1 : path;
 }
 
+/* ---------- Markdown message rendering ----------
+ * Assistant messages are laid out with the shared markdown parser
+ * (src/markdown.c). Display lines are wrapped into rows of styled runs; every
+ * run keeps a raw source offset so text selection and hit-testing still
+ * operate on the original message text. */
+#define GUI_MD_MAX_LINES 4096
+#define GUI_MD_MAX_ROWS 128
+#define GUI_MD_MAX_SLICES (VS_MD_MAX_RUNS_PER_LINE * 2)
+
+static VSMDLine *md_lines_scratch(void)
+{
+    static VSMDLine lines[GUI_MD_MAX_LINES];
+    return lines;
+}
+
+typedef struct { const VSMDRun *run; int off; int len; } MDSlice;
+typedef struct {
+    MDSlice slices[GUI_MD_MAX_SLICES];
+    int count;
+    int h;
+    int xoff;
+    int raw_start;
+} MDRow;
+
+static XFontStruct *md_font_for(App *a, const VSMDRun *r)
+{
+    if (r->style == VS_MD_RUN_BOLD) return a->bold;
+    if (r->style == VS_MD_RUN_CODE) return a->small;
+    return a->font;
+}
+
+static int md_row_height(const VSMDLine *ln, int lineh)
+{
+    switch (ln->kind) {
+    case VS_MD_LINE_HEADING: return lineh + (ln->level <= 1 ? 8 : ln->level == 2 ? 6 : 2);
+    case VS_MD_LINE_CODE: return lineh - 4;
+    case VS_MD_LINE_HR: return lineh - 6;
+    default: return lineh;
+    }
+}
+
+static int md_prefix_width(App *a, const VSMDLine *ln, XFontStruct *f)
+{
+    char b[16];
+    if (ln->kind != VS_MD_LINE_LIST) return 0;
+    if (!ln->ordered) return text_w(a, f, "\xe2\x80\xa2 ");
+    snprintf(b, sizeof(b), "%d. ", ln->number);
+    return text_w(a, f, b);
+}
+
+static int md_line_avail(const VSMDLine *ln, int maxw)
+{
+    if (ln->kind == VS_MD_LINE_QUOTE) return maxw - ln->level * 12;
+    return maxw;
+}
+
+/* Wrap one display line into rows of run slices. Must be used identically
+ * for measuring, drawing, and hit-testing so they never disagree. */
+static int md_compute_rows(App *a, const VSMDLine *ln, int maxw, int lineh, MDRow *rows, int cap)
+{
+    int rh = md_row_height(ln, lineh);
+    int n = 0, ri, curw = 0, started = 0;
+    int heading = ln->kind == VS_MD_LINE_HEADING;
+    MDRow *row;
+    if (cap <= 0) return 0;
+    row = &rows[0];
+    memset(row, 0, sizeof(*row));
+    row->h = rh;
+    if (ln->kind == VS_MD_LINE_QUOTE) row->xoff = ln->level * 12;
+    if (ln->kind == VS_MD_LINE_HR) return 1;
+    if (ln->kind == VS_MD_LINE_CODE) {
+        const VSMDRun *r = ln->run_count > 0 ? &ln->runs[0] : NULL;
+        const char *t = r ? r->text : "";
+        int len = r ? r->len : 0;
+        int avail = maxw - 32;
+        int off = 0;
+        if (avail < 32) avail = 32;
+        if (len == 0) {
+            row->h = rh; row->xoff = 12; row->raw_start = r ? r->raw_off : 0;
+            return 1;
+        }
+        while (off < len && n < cap) {
+            int take = len - off;
+            if (take > avail) {
+                take = (int)utf8_floor(t + off, (size_t)(len - off), (size_t)avail);
+                if (take <= 0) take = (int)utf8_next(t + off, (size_t)(len - off), 0);
+            }
+            row = &rows[n];
+            memset(row, 0, sizeof(*row));
+            row->h = rh; row->xoff = 12; row->count = 1;
+            row->slices[0].run = r; row->slices[0].off = off; row->slices[0].len = take;
+            row->raw_start = r ? r->raw_off + off : 0;
+            n++;
+            off += take;
+        }
+        if (n == 0) { memset(&rows[0], 0, sizeof(rows[0])); rows[0].h = rh; rows[0].xoff = 12; n = 1; }
+        return n;
+    }
+    for (ri = 0; ri < ln->run_count; ri++) {
+        const VSMDRun *run = &ln->runs[ri];
+        XFontStruct *f = heading ? a->bold : md_font_for(a, run);
+        const char *t = run->text;
+        int len = run->len, i = 0;
+        while (i < len) {
+            int j = i, ww, sp;
+            while (j < len && t[j] != ' ' && t[j] != '\t') j++;
+            sp = (j < len) ? 1 : 0;
+            ww = text_width_n(a, f, t + i, (size_t)(j - i));
+            if (started && curw > 0 && curw + ww > maxw) {
+                n++;
+                if (n >= cap) { n = cap; goto done; }
+                row = &rows[n];
+                memset(row, 0, sizeof(*row));
+                row->h = rh;
+                if (ln->kind == VS_MD_LINE_QUOTE) row->xoff = ln->level * 12;
+                curw = 0; started = 0;
+                i = j + sp;
+                continue;
+            }
+            if (row->count > 0) {
+                MDSlice *last = &row->slices[row->count - 1];
+                if (last->run == run && last->off + last->len == i) {
+                    last->len = j - last->off;
+                } else if (row->count < GUI_MD_MAX_SLICES) {
+                    row->slices[row->count].run = run;
+                    row->slices[row->count].off = i;
+                    row->slices[row->count].len = j - i;
+                    row->count++;
+                }
+            } else {
+                row->slices[0].run = run;
+                row->slices[0].off = i;
+                row->slices[0].len = j - i;
+                row->count = 1;
+                row->raw_start = run->raw_off + i;
+            }
+            if (started) curw += text_width_n(a, f, " ", 1);
+            curw += ww;
+            started = 1;
+            i = j + sp;
+        }
+    }
+done:
+    if (n == 0) { memset(&rows[0], 0, sizeof(rows[0])); rows[0].h = rh; n = 1; }
+    return n;
+}
+
+static int md_message_height(App *a, const char *s, int maxw, int lineh)
+{
+    VSMDLine *lines = md_lines_scratch();
+    int n = vs_markdown_layout(s ? s : "", lines, GUI_MD_MAX_LINES);
+    int h = 0, i;
+    if (n <= 0) return lineh;
+    for (i = 0; i < n; i++) {
+        MDRow rows[GUI_MD_MAX_ROWS];
+        int avail = md_line_avail(&lines[i], maxw);
+        int rn = md_compute_rows(a, &lines[i], avail, lineh, rows, GUI_MD_MAX_ROWS);
+        int r;
+        if (lines[i].blank_before) h += 8;
+        for (r = 0; r < rn; r++) h += rows[r].h;
+    }
+    return h > 0 ? h : lineh;
+}
+
+static void md_draw_message(App *a, int message_index, XFontStruct *base, unsigned long color,
+                            int x, int y, int maxw, int lineh, int clip_top, int clip_bottom,
+                            const char *s)
+{
+    VSMDLine *lines = md_lines_scratch();
+    int n = vs_markdown_layout(s ? s : "", lines, GUI_MD_MAX_LINES);
+    int i, yy = y;
+    size_t lo = 0, hi = 0;
+    int has_sel = a->selection.kind == SEL_MESSAGE && a->selection.message_index == message_index &&
+                  selection_bounds(a, &lo, &hi);
+    for (i = 0; i < n; i++) {
+        VSMDLine *ln = &lines[i];
+        MDRow rows[GUI_MD_MAX_ROWS];
+        int avail = md_line_avail(ln, maxw);
+        int rn = md_compute_rows(a, ln, avail, lineh, rows, GUI_MD_MAX_ROWS);
+        int heading = ln->kind == VS_MD_LINE_HEADING;
+        int r;
+        if (ln->blank_before) yy += 8;
+        for (r = 0; r < rn; r++) {
+            MDRow *row = &rows[r];
+            int rh = row->h;
+            int tx, k;
+            if (yy + rh < clip_top) { yy += rh; continue; }
+            if (yy > clip_bottom + rh) return;
+            if (ln->kind == VS_MD_LINE_HR) {
+                XSetForeground(a->dpy, a->gc, a->c.border);
+                XDrawLine(a->dpy, a->canvas, a->gc, x, yy + rh / 2, x + maxw, yy + rh / 2);
+                yy += rh;
+                continue;
+            }
+            if (ln->kind == VS_MD_LINE_CODE) {
+                XSetForeground(a->dpy, a->gc, a->c.soft);
+                XFillRectangle(a->dpy, a->canvas, a->gc, x, yy + 1, (unsigned int)maxw, (unsigned int)maxi(1, rh - 2));
+                XSetForeground(a->dpy, a->gc, a->c.border);
+                XFillRectangle(a->dpy, a->canvas, a->gc, x, yy + 1, 3, (unsigned int)maxi(1, rh - 2));
+            }
+            if (ln->kind == VS_MD_LINE_QUOTE) {
+                XSetForeground(a->dpy, a->gc, a->c.accent);
+                XFillRectangle(a->dpy, a->canvas, a->gc, x, yy, 3, (unsigned int)rh);
+            }
+            tx = x + row->xoff;
+            if (ln->kind == VS_MD_LINE_LIST && r == 0) {
+                char marker[16];
+                const char *mk = "\xe2\x80\xa2 ";
+                if (ln->ordered) { snprintf(marker, sizeof(marker), "%d. ", ln->number); mk = marker; }
+                draw_text(a, base, a->c.muted, tx, yy + rh - base->descent, mk);
+                tx += md_prefix_width(a, ln, base);
+            }
+            for (k = 0; k < row->count; k++) {
+                MDSlice *sl = &row->slices[k];
+                XFontStruct *f = heading ? a->bold : md_font_for(a, sl->run);
+                unsigned long col = color;
+                int w = text_width_n(a, f, sl->run->text + sl->off, (size_t)sl->len);
+                if (sl->run->style == VS_MD_RUN_CODE && !heading) {
+                    int fh = f->ascent + f->descent;
+                    XSetForeground(a->dpy, a->gc, a->c.soft);
+                    XFillRectangle(a->dpy, a->canvas, a->gc, tx - 2, yy + (rh - fh) / 2 - 1,
+                                   (unsigned int)(w + 5), (unsigned int)(fh + 2));
+                }
+                if (has_sel && sl->len > 0) {
+                    int rs = sl->run->raw_off + sl->off;
+                    int re = rs + sl->len;
+                    int s0 = (int)lo > rs ? (int)lo - rs : 0;
+                    int s1 = (int)hi < re ? (int)hi - rs : sl->len;
+                    if (s1 > s0) {
+                        size_t tn;
+                        tn = utf8_floor(sl->run->text + sl->off, (size_t)sl->len, (size_t)s0);
+                        s0 = (int)tn;
+                        tn = utf8_floor(sl->run->text + sl->off + s0, (size_t)(sl->len - s0), (size_t)(s1 - s0));
+                        s1 = s0 + (int)tn;
+                        if (s1 > s0) {
+                            int sx0 = tx + text_width_n(a, f, sl->run->text + sl->off, (size_t)s0);
+                            int sw = text_width_n(a, f, sl->run->text + sl->off + s0, (size_t)(s1 - s0));
+                            XSetForeground(a->dpy, a->gc, a->c.selection);
+                            XFillRectangle(a->dpy, a->canvas, a->gc, sx0, yy - f->ascent - 1,
+                                           (unsigned int)maxi(1, sw), (unsigned int)(f->ascent + f->descent + 2));
+                        }
+                    }
+                }
+                if (sl->len > 0) {
+                    char tmp[1024];
+                    size_t tn;
+                    tn = (size_t)sl->len;
+                    if (tn >= sizeof(tmp)) tn = utf8_floor(sl->run->text + sl->off, (size_t)sl->len, sizeof(tmp) - 1);
+                    memcpy(tmp, sl->run->text + sl->off, tn);
+                    tmp[tn] = 0;
+                    draw_text(a, f, col, tx, yy + rh - f->descent - (rh - lineh) / 2, tmp);
+                }
+                tx += w;
+            }
+            yy += rh;
+        }
+    }
+}
+
+static size_t md_offset_at(App *a, const char *s, int maxw, int x, int first_baseline,
+                           int px, int py, int lineh)
+{
+    VSMDLine *lines = md_lines_scratch();
+    int n = vs_markdown_layout(s ? s : "", lines, GUI_MD_MAX_LINES);
+    int i, yy = first_baseline;
+    size_t best = 0;
+    int found = 0;
+    for (i = 0; i < n && !found; i++) {
+        VSMDLine *ln = &lines[i];
+        MDRow rows[GUI_MD_MAX_ROWS];
+        int avail = md_line_avail(ln, maxw);
+        int rn = md_compute_rows(a, ln, avail, lineh, rows, GUI_MD_MAX_ROWS);
+        int heading = ln->kind == VS_MD_LINE_HEADING;
+        int r;
+        if (ln->blank_before) yy += 8;
+        for (r = 0; r < rn && !found; r++) {
+            MDRow *row = &rows[r];
+            int rh = row->h;
+            if (py >= yy - lineh && py < yy - lineh + rh) {
+                int tx = x + row->xoff;
+                int k;
+                if (ln->kind == VS_MD_LINE_LIST && r == 0) tx += md_prefix_width(a, ln, a->font);
+                if (px < tx) { best = (size_t)row->raw_start; found = 1; break; }
+                for (k = 0; k < row->count && !found; k++) {
+                    MDSlice *sl = &row->slices[k];
+                    XFontStruct *f = heading ? a->bold : md_font_for(a, sl->run);
+                    int w = text_width_n(a, f, sl->run->text + sl->off, (size_t)sl->len);
+                    if (px < tx + w) {
+                        size_t pos = (size_t)sl->off;
+                        size_t end = (size_t)(sl->off + sl->len);
+                        while (pos < end) {
+                            size_t nxt = utf8_next(sl->run->text, (size_t)sl->run->len, pos);
+                            int cw = text_width_n(a, f, sl->run->text + pos, nxt - pos);
+                            if (px < tx + cw) { best = (size_t)sl->run->raw_off + pos; found = 1; break; }
+                            tx += cw;
+                            pos = nxt;
+                        }
+                        if (!found) { best = (size_t)(sl->run->raw_off + sl->len); found = 1; }
+                    } else {
+                        tx += w;
+                    }
+                }
+                if (!found && row->count > 0) {
+                    MDSlice *sl = &row->slices[row->count - 1];
+                    best = (size_t)(sl->run->raw_off + sl->off + sl->len);
+                    found = 1;
+                } else if (!found) {
+                    best = (size_t)row->raw_start;
+                    found = 1;
+                }
+            }
+            yy += rh;
+        }
+    }
+    if (!found && s) best = strlen(s);
+    return best;
+}
+
 static void free_messages(App *a)
 {
     int i;
@@ -1034,7 +1352,7 @@ static int message_step_height(App *a, int index, int cw)
     } else if (m->role == UI_ROLE_TRACE) {
         th = trace_body_height(a, m, cw);step=m->collapsed ? 48 : 62 + th;
     } else {
-        th = wrapped_height(a, a->font, m->text, cw - 50, 20);step=maxi(th + 20, 46) + 18;
+        th = md_message_height(a, m->text ? m->text : "", cw - 50, 20);step=maxi(th + 20, 46) + 18;
     }
     m->layout_valid=1;m->layout_cw=cw;m->layout_collapsed=m->collapsed;m->layout_text_height=th;m->layout_step_height=step;return step;
 }
@@ -1277,8 +1595,8 @@ static void draw_messages(App *a, int chat_top, int chat_bottom, int cx, int cw)
                 draw_text(a, a->bold, a->c.panel, cx + 9, y + 24, "V");
                 strcpy(role, "VibeSolaris");
                 draw_text(a, a->bold, a->c.text, cx + 42, y + 18, role);
-                draw_wrapped_message(a, i, a->font, a->c.text, cx + 42, y + 40, cw - 50, 20,
-                                     chat_top, chat_bottom, a->messages[i].text);
+                md_draw_message(a, i, a->font, a->c.text, cx + 42, y + 40, cw - 50, 20,
+                                chat_top, chat_bottom, a->messages[i].text);
             }
         }
         y += message_step_height(a, i, cw);
@@ -2521,9 +2839,9 @@ static int message_offset_at(App *a,int px,int py,int *message_index,size_t *off
                 }
             }
         }else{
-            th=wrapped_height(a, a->font,a->messages[i].text,cw-50,20);tx=cx+42;baseline=y+40;maxw=cw-50;bottom=baseline+th+a->font->descent;
+            th=md_message_height(a,a->messages[i].text?a->messages[i].text:"",cw-50,20);tx=cx+42;baseline=y+40;maxw=cw-50;bottom=baseline+th+a->font->descent;
             if(py>=baseline-a->font->ascent-3&&py<=bottom&&px>=tx-4&&px<=tx+maxw+4){
-                *message_index=i;*offset=wrapped_offset_at(a,a->font,a->messages[i].text,maxw,tx,baseline,px,py,20);return 1;
+                *message_index=i;*offset=md_offset_at(a,a->messages[i].text,maxw,tx,baseline,px,py,20);return 1;
             }
         }
         y+=message_step_height(a,i,cw);

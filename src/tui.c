@@ -632,7 +632,12 @@ static void tui_stream_render_final_locked(const char *answer,int cancelled)
         cprintf(T_BOLD T_GREEN,"\n%s\n",tui_stream_heading);
         tui_stream_heading_shown=1;
     }
-    tui_print_bounded(answer,32U*1024U,128U*1024U);
+    /* Render the completed answer with markdown formatting (headings, code
+       blocks, lists, bold/inline code) unless the user asked for raw full
+       output (/output full). Streaming chunks above stay raw; only the
+       final render is styled. */
+    if(answer&&tui_output_mode<2)vs_markdown_print(answer,tui_colour);
+    else tui_print_bounded(answer,32U*1024U,128U*1024U);
     tui_stream_line_start=1;
     tui_stream_answer_rendered=1;
 }

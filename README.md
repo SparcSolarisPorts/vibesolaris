@@ -421,6 +421,10 @@ The GUI is intentionally pure Xlib. It does not load a web browser engine and do
 
 Mouse dragging selects text in the composer and chat messages. Selection can be copied into other X11 applications.
 
+### Markdown rendering
+
+Assistant answers are rendered as Markdown in both UIs. Headings are bolded (and tinted in the TUI), fenced code blocks get a soft background with a language-tagged first line, inline `code`, **bold**, and *italic* spans are styled, links keep their URL visible, and bullet/numbered lists, block quotes, and thematic breaks are drawn properly. Text selection in the GUI still operates on the raw message, markers included. The TUI applies the same rendering to the completed answer (streaming chunks stay raw); `/output full` keeps the raw text view.
+
 ### Project graph and online research
 
 VibeSolaris 0.12.0 adds an Obsidian-style project graph directly to the Xlib GUI. Click **Graph** in the top bar, press `Ctrl/Meta+G`, or type `/graph files` to open a force-directed file dependency view. `Ctrl/Meta+Shift+G` or `/graph fields` switches to a C/C++ structure-field view. The graph understands quoted C/C++ includes, common quoted import/require forms, Markdown links and `[[wiki links]]`. Click a node to see its source path. Large repositories are deliberately bounded; point the agent or TUI graph command at a narrower subtree when you want a denser local view.
