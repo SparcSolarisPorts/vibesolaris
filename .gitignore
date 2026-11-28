@@ -4,3 +4,4 @@ vibesolaris-gui
 *.o
 
 dist/*
+vibesolaris-asan
