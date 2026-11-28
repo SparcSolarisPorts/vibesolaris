@@ -186,11 +186,23 @@ static void parse_file_imports(const char *path, char imports[][VS_MAX_PATH], in
     fclose(f);
 }
 
-/* Walk directory recursively */
+/* Walk directory recursively.  The -name alternatives are parenthesised with
+   -type f so only regular source files match (a bare -o chain would also
+   match directories and symlinks named *.js etc.), and the directory is
+   single-quote escaped so an apostrophe in the project path cannot break
+   out of the quoted word. */
 static void walk_directory(const char *dir, char files[][VS_MAX_PATH], int *count, int max)
 {
-    char cmd[VS_MAX_PATH + 64];
-    snprintf(cmd, sizeof(cmd), "find '%s' -type f -name '*.[ch]' -o -name '*.cpp' -o -name '*.java' -o -name '*.py' -o -name '*.rs' -o -name '*.go' -o -name '*.ts' -o -name '*.js' -o -name '*.kt' -o -name '*.rb' 2>/dev/null | head -%d", dir, max);
+    char esc[VS_MAX_PATH * 2], cmd[VS_MAX_PATH * 2 + 128];
+    size_t ei = 0, i;
+    if (!dir || !*dir) return;
+    if (strlen(dir) > VS_MAX_PATH - 1) return;
+    for (i = 0; dir[i] && ei < sizeof(esc) - 2; i++) {
+        if (dir[i] == '\'') { esc[ei++] = '\''; esc[ei++] = '\\'; esc[ei++] = '\''; }
+        else esc[ei++] = dir[i];
+    }
+    esc[ei] = 0;
+    snprintf(cmd, sizeof(cmd), "find '%s' -type f \\( -name '*.[ch]' -o -name '*.cpp' -o -name '*.java' -o -name '*.py' -o -name '*.rs' -o -name '*.go' -o -name '*.ts' -o -name '*.js' -o -name '*.kt' -o -name '*.rb' \\) 2>/dev/null | head -%d", esc, max);
 
     FILE *fp = popen(cmd, "r");
     if (!fp) return;
@@ -201,6 +213,7 @@ static void walk_directory(const char *dir, char files[][VS_MAX_PATH], int *coun
         if (nl) *nl = 0;
         if (path[0]) {
             strncpy(files[*count], path, VS_MAX_PATH - 1);
+            files[*count][VS_MAX_PATH - 1] = 0;   /* strncpy may leave no NUL */
             (*count)++;
         }
     }
@@ -215,6 +228,7 @@ void vs_project_index_init(const char *root)
     g_index_valid = 0;
     if (!root) return;
     strncpy(g_index.root, root, VS_MAX_PATH - 1);
+    g_index.root[VS_MAX_PATH - 1] = 0;
 
     /* Set up index directory */
     const char *home = getenv("HOME");
