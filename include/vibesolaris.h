@@ -1221,6 +1221,7 @@ int  vs_workflow_take_pending_task(VSContext *ctx, char *out, size_t cap);
 void vs_project_state_refresh(VSContext *ctx);
 void vs_project_state_sync(VSContext *ctx);
 void vs_project_state_log_turn(VSContext *ctx, const char *user, const char *answer, int rounds);
+char *vs_project_plans_list(const VSContext *ctx); /* caller frees */
 char *vs_project_memory_prompt_fragment(const VSContext *ctx);
 void vs_init(VSContext *ctx);
 void vs_shutdown(VSContext *ctx);

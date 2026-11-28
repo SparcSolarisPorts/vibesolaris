@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
@@ -126,7 +127,57 @@ int main(void){
      CHECK(body&&strstr(body,"second request")&&!strstr(body,"subagent task"),"subagent turns are not written to the project session log");
      free(body);}
 
+    /* ---- plan history (.vibesolaris/plans/) ----
+       The plan completed two blocks above must have been archived with its
+       final (completed) body when the last task finished. */
+    snprintf(path,sizeof(path),"%s/plans",vsdir);
+    {struct stat st;CHECK(stat(path,&st)==0&&S_ISDIR(st.st_mode),"completing a plan creates .vibesolaris/plans/");}
+    {DIR *dp=opendir(path);struct dirent *de;int nfiles=0;char found[768];
+     found[0]=0;
+     CHECK(dp!=NULL,"plans directory is readable");
+     if(dp){while((de=readdir(dp))){if(de->d_name[0]=='.')continue;
+         if(strstr(de->d_name,".md")){nfiles++;if(!found[0])snprintf(found,sizeof(found),"%s/%s",path,de->d_name);}}
+        closedir(dp);}
+     CHECK(nfiles==1,"exactly one archive exists after one completion");
+     body=found[0]?read_all(found):NULL;
+     CHECK(body&&strstr(body,"status: completed")&&strstr(body,"title: Cross session plan"),"completed archive carries status and title header");
+     CHECK(body&&strstr(body,"1|0|-|completed|First task")&&strstr(body,"2|1|1|completed|Second task"),"completed archive keeps the final task progress");
+     free(body);}
+
+    /* A completed plan replaced by a new titled plan is NOT double-archived;
+       the new plan simply takes over plan.md. */
+    ctx_in(&c);make_plan(&c.workflow,"Second plan");
+    vs_project_state_sync(&c);
+    {DIR *dp=opendir(path);struct dirent *de;int nfiles=0;
+     if(dp){while((de=readdir(dp))){if(de->d_name[0]=='.')continue;if(strstr(de->d_name,".md"))nfiles++;}closedir(dp);}
+     CHECK(nfiles==1,"adopting a new plan after completion adds no archive");}
+
+    /* An incomplete plan replaced by another title IS archived superseded. */
+    ctx_in(&c);make_plan(&c.workflow,"Third plan");
+    vs_project_state_sync(&c);
+    {DIR *dp=opendir(path);struct dirent *de;int nfiles=0;char sup[768];sup[0]=0;
+     if(dp){while((de=readdir(dp))){if(de->d_name[0]=='.')continue;
+         if(strstr(de->d_name,".md")){nfiles++;if(strstr(de->d_name,"Second-plan")||strstr(de->d_name,"second-plan"))snprintf(sup,sizeof(sup),"%s/%s",path,de->d_name);}}
+        closedir(dp);}
+     CHECK(nfiles==2,"replacing an incomplete plan archives it");
+     body=sup[0]?read_all(sup):NULL;
+     CHECK(body&&strstr(body,"status: superseded")&&strstr(body,"title: Second plan"),"superseded archive names the abandoned plan");
+     CHECK(body&&strstr(body,"ready|First task"),"superseded archive keeps the progress reached");
+     free(body);}
+
+    /* The list view reflects history + current state. */
+    {char *l=vs_project_plans_list(&c);
+     CHECK(l&&strstr(l,"[completed]")&&strstr(l,"Cross session plan"),"plans list shows the completed archive");
+     CHECK(l&&strstr(l,"[superseded]")&&strstr(l,"Second plan"),"plans list shows the superseded archive");
+     CHECK(l&&strstr(l,"Third plan")&&strstr(l,"in progress"),"plans list shows the current plan and its progress");
+     free(l);}
+
     /* cleanup */
+    {DIR *dp=opendir(path);struct dirent *de;
+     if(dp){while((de=readdir(dp))){if(de->d_name[0]=='.')continue;
+         char f[768];snprintf(f,sizeof(f),"%s/%s",path,de->d_name);unlink(f);}
+        closedir(dp);}}
+    snprintf(path,sizeof(path),"%s/plans",vsdir);rmdir(path);
     snprintf(path,sizeof(path),"%s/plan.md",vsdir);unlink(path);
     snprintf(path,sizeof(path),"%s/memory.md",vsdir);unlink(path);
     {char day[32];time_t now=time(NULL);struct tm *tm_=localtime(&now);

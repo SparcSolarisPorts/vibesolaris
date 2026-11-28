@@ -827,6 +827,7 @@ static void help(void)
     cprintf(T_CYAN,"  /history status|clear\n");
     cprintf(T_CYAN,"  /resume [ID]                  ");printf("continue a saved conversation (default: this project); start with -c/--resume/--continue\n");
     cprintf(T_CYAN,"  /conversations                ");printf("list saved conversations (one per project, auto-saved each turn)\n");
+    cprintf(T_CYAN,"  /plans                        ");printf("show plan history: archived plans (.vibesolaris/plans/) and the current plan\n");
     cprintf(T_CYAN,"  /hooks list|add [pre|post] PATTERN CMD|remove INDEX|clear\n");
     cprintf(T_CYAN,"  /slash list|add NAME CMD|remove NAME|clear\n");
     cprintf(T_DIM,"  Custom slash commands may use $ARGS in their command template.\n");
@@ -1194,6 +1195,8 @@ int main(int argc, char **argv)
             printf("native_tools=%s (native tools array sent to custom gateways: %s)\n",c.native_tools_enabled?"on":"off",c.native_tools_enabled?"on":"off");
         } else if (!strcmp(line, "/conversations")) {
             char *l=vs_conversation_list(64);if(l){printf("%s",l);free(l);}
+        } else if (!strcmp(line, "/plans")) {
+            char *l=vs_project_plans_list(&c);if(l){cprintf(T_BOLD T_BLUE,"Plans\n");printf("%s",l);free(l);}
         } else if (!strncmp(line, "/resume ", 8)) {
             const char *rid=line+8;
             if(vs_conversation_load(&c,rid)==0)successf("resumed conversation %s (%d message(s))\n",rid,c.history_count);

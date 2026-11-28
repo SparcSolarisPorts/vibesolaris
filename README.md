@@ -23,16 +23,17 @@ Project documentation and user-facing text use **British English** (`colour`, `b
 6. [Using the GUI](#using-the-gui)
 7. [Using the TUI](#using-the-tui)
 8. [Files, commands, and AGENT.MD](#files-commands-and-agentmd)
-9. [MCP](#mcp)
-10. [Skills](#skills)
-11. [Activity trace](#activity-trace)
-12. [Caching](#caching)
-13. [Encrypted configuration](#encrypted-configuration)
-14. [OAuth](#oauth)
-15. [Build/package output](#buildpackage-output)
-16. [Troubleshooting](#troubleshooting)
-17. [Security](#security)
-18. [Licence](#licence)
+9. [Project memory and plan history](#project-memory-and-plan-history)
+10. [MCP](#mcp)
+11. [Skills](#skills)
+12. [Activity trace](#activity-trace)
+13. [Caching](#caching)
+14. [Encrypted configuration](#encrypted-configuration)
+15. [OAuth](#oauth)
+16. [Build/package output](#buildpackage-output)
+17. [Troubleshooting](#troubleshooting)
+18. [Security](#security)
+19. [Licence](#licence)
 
 ## Quick start
 
@@ -770,6 +771,19 @@ The agent can request host operations including:
 VibeSolaris returns the operation result to the model and can continue for a bounded number of tool rounds.
 
 Run the program as an ordinary user in the project directory you intend it to modify.
+
+## Project memory and plan history
+
+Each project keeps durable state in a `.vibesolaris/` directory inside the working copy, so the agent remembers across sessions what it would otherwise lose when the program closes:
+
+- `.vibesolaris/memory.md` — durable project memory, loaded into the system prompt every turn (capped at 4 KB). The agent is taught to append lasting facts here itself — build/test steps, platform quirks, design decisions, pending issues — using its regular file tools. Review or prune the file any time; the agent never deletes entries on its own.
+- `.vibesolaris/plan.md` — live mirror of the currently accepted plan with per-task status, rewritten at the end of every turn. On the first turn of a new session an incomplete stored plan is restored into the workflow automatically, so multi-session tasks resume where they stopped. Completed plans are not restored.
+- `.vibesolaris/plans/` — history of past plans, Claude Code-style. When the last task of a plan completes, the finished plan (with its final task progress) is archived here as `<timestamp>_<plan-slug>.md` marked `status: completed`. When a new, differently-titled plan replaces one that was still in progress, the abandoned plan is archived the same way marked `status: superseded`. Every archive is a self-contained Markdown file with a small front-matter header (`status`, `archived_at`, `title`) followed by the familiar plan body, so the full record of what was planned and what happened stays in the project.
+- `.vibesolaris/sessions/` — per-day log of turn outcomes (request, rounds, token counts, a bounded answer excerpt).
+
+Use `/plans` in the TUI to see the history: archived plans with their status, plus the current plan and whether it is in progress or completed. Use `/plan` to inspect the live plan itself.
+
+Everything degrades to a no-op when the directory cannot be created, so read-only working copies are never polluted by force.
 
 ## MCP
 

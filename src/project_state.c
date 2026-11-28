@@ -13,6 +13,11 @@
  *                            task status; restored into the workflow on the
  *                            first turn of a new session so a multi-session
  *                            task survives a restart
+ *   .vibesolaris/plans/     history of past plans (Claude Code-style): every
+ *                            plan that completes or is replaced by a new one
+ *                            is archived here as its own <timestamp>_<slug>.md
+ *                            with a status header, so a project keeps the
+ *                            full record of what was planned and what happened
  *   .vibesolaris/sessions/   per-day log of turn outcomes (request, rounds,
  *                            token counts, bounded answer excerpt)
  *
@@ -23,6 +28,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <dirent.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -117,30 +124,173 @@ static int task_status_from_name(const char *s){
     return VS_TASK_PLANNED;
 }
 
+/* Render the accepted plan to an already-open file. */
+static void write_plan_body(FILE *f,const VSWorkflow *w,int all_complete){
+    int i;
+    fprintf(f,"# VibeSolaris Plan\n");
+    fprintf(f,"title: %s\n",w->title);
+    fprintf(f,"revision: %lu\n",(unsigned long)w->accepted_revision);
+    fprintf(f,"state: %s\n\n",all_complete?"completed":"accepted");
+    fprintf(f,"tasks:\n");
+    for(i=0;i<w->task_count;i++){
+        const VSTaskRecord *t=&w->tasks[i];int k;
+        fprintf(f,"%d|%d|",t->id,t->parent_id);
+        if(t->dependency_count<=0)fprintf(f,"-");
+        else for(k=0;k<t->dependency_count;k++)fprintf(f,"%s%d",k?",":"",t->dependencies[k]);
+        fprintf(f,"|%s|%s\n",task_status_name(t->status),t->title);
+    }
+}
+
+/* Summarize a stored plan.md: title, whether it has tasks, and whether any
+   task is still incomplete.  Used to detect completion / replacement so the
+   old plan can be archived before plan.md is overwritten. */
+static void summarize_plan_file(const char *buf,char *title,size_t title_cap,int *has_tasks,int *incomplete){
+    const char *p=buf;int tasks_seen=0;
+    if(title_cap)title[0]=0;
+    *has_tasks=0;*incomplete=0;
+    if(!buf)return;
+    while(*p){
+        char line[1024];size_t ll=0;
+        while(p[0]&&p[0]!='\n'&&ll<sizeof(line)-1)line[ll++]=*p++;
+        line[ll]=0;if(p[0]=='\n')p++;
+        if(!strncmp(line,"title: ",7)){snprintf(title,title_cap,"%s",line+7);continue;}
+        if(!strcmp(line,"tasks:")){tasks_seen=1;continue;}
+        if(!tasks_seen||!isdigit((unsigned char)line[0]))continue;
+        *has_tasks=1;
+        {const char *s=strchr(line,'|');s=s?strchr(s+1,'|'):NULL;s=s?strchr(s+1,'|'):NULL;
+         if(s&&strncmp(s+1,"completed|",10)!=0)*incomplete=1;}
+    }
+}
+
+static void slug_from_title(const char *title,char *out,size_t cap){
+    size_t n=0;int last_dash=0;
+    if(cap)out[0]=0;
+    if(!title||!cap)return;
+    while(*title&&n<cap-1){
+        unsigned char ch=(unsigned char)*title++;
+        if(isalnum(ch)){out[n++]=(char)tolower(ch);last_dash=0;}
+        else if(!last_dash&&n>0){out[n++]='-';last_dash=1;}
+    }
+    while(n>0&&(out[n-1]=='-'||out[n-1]=='.'))n--;
+    out[n]=0;
+    if(!out[0])snprintf(out,cap,"plan");
+}
+
+/* Archive a plan body into .vibesolaris/plans/<timestamp>_<slug>.md with a
+   status header.  Returns 0 on success, -1 when archiving was not possible
+   (read-only project, etc.) — plan.md handling continues regardless. */
+static int archive_plan(VSContext *c,const char *dir,const char *status,const char *title,const char *body){
+    char plans_dir[VS_MAX_PATH],slug[48],path[VS_MAX_PATH+64];
+    FILE *f;time_t now;struct tm *tm_;char stamp[32];
+    struct stat st;int suffix=2;
+    if(!c||!dir||!status||!body)return -1;
+    if(snprintf(plans_dir,sizeof(plans_dir),"%s/plans",dir)>=(int)sizeof(plans_dir))return -1;
+    if(stat(plans_dir,&st)!=0){if(mkdir(plans_dir,0700)!=0)return -1;}
+    else if(!S_ISDIR(st.st_mode))return -1;
+    now=time(NULL);tm_=localtime(&now);if(!tm_)return -1;
+    strftime(stamp,sizeof(stamp),"%Y%m%d-%H%M%S",tm_);
+    slug_from_title(title,slug,sizeof(slug));
+    if(snprintf(path,sizeof(path),"%s/%s_%s.md",plans_dir,stamp,slug)>=(int)sizeof(path))return -1;
+    /* Second-resolution stamp can collide within one turn; disambiguate. */
+    while(access(path,F_OK)==0&&suffix<100){
+        if(snprintf(path,sizeof(path),"%s/%s_%s-%d.md",plans_dir,stamp,slug,suffix)>=(int)sizeof(path))return -1;
+        suffix++;
+    }
+    f=fopen(path,"w");
+    if(!f)return -1;
+    fprintf(f,"---\nstatus: %s\narchived_at: %s",status,stamp);
+    if(tm_)fprintf(f," (%04d-%02d-%02d %02d:%02d)",tm_->tm_year+1900,tm_->tm_mon+1,tm_->tm_mday,tm_->tm_hour,tm_->tm_min);
+    fprintf(f,")\ntitle: %s\n---\n\n",title?title:"(untitled)");
+    fputs(body,f);
+    fclose(f);
+    {char tb[192];snprintf(tb,sizeof(tb),"archived %s plan \"%s\" to .vibesolaris/plans/",status,title?title:"(untitled)");
+     vs_trace(c,"project-plan-archived",tb);}
+    return 0;
+}
+
 void vs_project_state_sync(VSContext *c){
     char dir[VS_MAX_PATH],path[VS_MAX_PATH+32];
     FILE *f;int i,all_complete=1;
+    char *old=NULL;char old_title[VS_PLAN_TITLE_MAX];int old_has_tasks=0,old_incomplete=0;
     if(!c)return;
     if(c->subagent_depth>0)return; /* subagent workflows never touch the project plan file */
     if(!vs_workflow_authorized(&c->workflow)||c->workflow.task_count<=0)return;
     for(i=0;i<c->workflow.task_count;i++)if(c->workflow.tasks[i].status!=VS_TASK_COMPLETED)all_complete=0;
     if(project_dir(c,dir,sizeof(dir),0,1)!=0)return;
     if(snprintf(path,sizeof(path),"%s/plan.md",dir)>=(int)sizeof(path))return;
+    /* Archive before overwrite: a plan that just completed is stored as the
+       new (completed) body; a plan replaced by a differently-titled one while
+       still incomplete is stored as the old (abandoned) body.  A completed
+       plan under the same title was already archived at completion time. */
+    old=read_file(path,128U*1024U);
+    if(old){
+        summarize_plan_file(old,old_title,sizeof(old_title),&old_has_tasks,&old_incomplete);
+        if(old_has_tasks&&old_title[0]){
+            if(old_incomplete&&strcmp(old_title,c->workflow.title)!=0)
+                archive_plan(c,dir,"superseded",old_title,old);
+            else if(old_incomplete&&all_complete&&strcmp(old_title,c->workflow.title)==0){
+                char *new_body=NULL;size_t new_body_len=0;FILE *ms=open_memstream(&new_body,&new_body_len);
+                if(ms){write_plan_body(ms,&c->workflow,1);fclose(ms);
+                    if(new_body)archive_plan(c,dir,"completed",c->workflow.title,new_body);
+                    free(new_body);}
+            }
+        }
+    }
+    free(old);
     f=fopen(path,"w");
     if(!f){vs_trace(c,"project-state","could not write .vibesolaris/plan.md");return;}
-    fprintf(f,"# VibeSolaris Plan\n");
-    fprintf(f,"title: %s\n",c->workflow.title);
-    fprintf(f,"revision: %lu\n",(unsigned long)c->workflow.accepted_revision);
-    fprintf(f,"state: %s\n\n",all_complete?"completed":"accepted");
-    fprintf(f,"tasks:\n");
-    for(i=0;i<c->workflow.task_count;i++){
-        const VSTaskRecord *t=&c->workflow.tasks[i];int k;
-        fprintf(f,"%d|%d|",t->id,t->parent_id);
-        if(t->dependency_count<=0)fprintf(f,"-");
-        else for(k=0;k<t->dependency_count;k++)fprintf(f,"%s%d",k?",":"",t->dependencies[k]);
-        fprintf(f,"|%s|%s\n",task_status_name(t->status),t->title);
-    }
+    write_plan_body(f,&c->workflow,all_complete);
     fclose(f);
+}
+
+/* List the plan history: archived plans (status + title parsed from each
+   file's header) followed by the current plan.md state.  Caller frees. */
+char *vs_project_plans_list(const VSContext *c){
+    char dir[VS_MAX_PATH],plans_dir[VS_MAX_PATH],path[VS_MAX_PATH+64];
+    char *out;size_t cap=8192,pos=0;
+    DIR *dp;struct dirent *de;
+    struct stat st;
+    if(!c)return NULL;
+    out=(char*)malloc(cap);if(!out)return NULL;
+    pos+=snprintf(out+pos,cap-pos,"Plan history (.vibesolaris/plans/)\n");
+    if(project_dir(c,dir,sizeof(dir),0,0)==0){
+        if(snprintf(plans_dir,sizeof(plans_dir),"%s/plans",dir)>=(int)sizeof(plans_dir))plans_dir[0]=0;
+        if(plans_dir[0]&&stat(plans_dir,&st)==0&&S_ISDIR(st.st_mode)&&(dp=opendir(plans_dir))){
+            int count=0;
+            while((de=readdir(dp))){
+                FILE *pf;char line[256],status[32]="?",title[128]="";int in_fm=0,dashes=0;
+                if(de->d_name[0]=='.')continue;
+                if(!strstr(de->d_name,".md"))continue;
+                if(snprintf(path,sizeof(path),"%s/%s",plans_dir,de->d_name)>=(int)sizeof(path))continue;
+                pf=fopen(path,"r");
+                if(!pf)continue;
+                while(fgets(line,sizeof(line),pf)&&dashes<2){
+                    if(line[0]=='-'&&line[1]=='-'&&line[2]=='-'){dashes++;in_fm=(dashes==1);continue;}
+                    if(!in_fm)continue;
+                    if(!strncmp(line,"status: ",8)){snprintf(status,sizeof(status),"%s",line+8);status[strcspn(status,"\r\n")]=0;}
+                    else if(!strncmp(line,"title: ",7)){snprintf(title,sizeof(title),"%s",line+7);title[strcspn(title,"\r\n")]=0;}
+                }
+                fclose(pf);
+                pos+=snprintf(out+pos,cap-pos,"  [%s] %s — %s\n",status,de->d_name,title[0]?title:"(untitled)");
+                count++;
+            }
+            closedir(dp);
+            if(!count)pos+=snprintf(out+pos,cap-pos,"  (no archived plans yet)\n");
+        } else pos+=snprintf(out+pos,cap-pos,"  (no archived plans yet)\n");
+        /* Current plan state. */
+        if(snprintf(path,sizeof(path),"%s/plan.md",dir)<(int)sizeof(path)){
+            char *body=read_file(path,64U*1024U);
+            if(body){
+                char title[VS_PLAN_TITLE_MAX];int has_tasks,incomplete;
+                summarize_plan_file(body,title,sizeof(title),&has_tasks,&incomplete);
+                if(has_tasks)
+                    pos+=snprintf(out+pos,cap-pos,"\nCurrent plan (.vibesolaris/plan.md): \"%s\" — %s\n",
+                        title,incomplete?"in progress":"completed");
+                free(body);
+            }
+        }
+    }
+    return out;
 }
 
 /* Restore a stored plan into the workflow once per session.  Skipped when a
