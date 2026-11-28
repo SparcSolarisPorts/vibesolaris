@@ -5,3 +5,4 @@ vibesolaris-gui
 
 dist/*
 vibesolaris-asan
+vibesolaris-asan.dSYM/
