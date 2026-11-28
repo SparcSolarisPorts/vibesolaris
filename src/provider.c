@@ -43,6 +43,44 @@ static char *json_unescape_string(const char *p){
     }
     o[n]=0;return o;
 }
+/* Gatekeeper for non-streaming provider bodies: a 200 response whose body
+   is truncated or proxied garbage must never reach the text extractors —
+   they fall back to returning the raw body bytes as the model's answer, so a
+   mid-transfer truncation would surface raw JSON in the chat.  Mere
+   substring checks are not enough: a body cut inside the first text block
+   still contains "content"/"choices", so require a complete, balanced
+   top-level JSON value. */
+static int json_document_complete(const char *s){
+    const char *p;int depth=0,in_str=0,esc=0;
+    if(!s)return 0;
+    while(*s==' '||*s=='\t'||*s=='\r'||*s=='\n')s++;
+    if(*s!='{'&&*s!='[')return 0;
+    for(p=s;*p;p++){
+        char ch=*p;
+        if(in_str){if(esc)esc=0;else if(ch=='\\')esc=1;else if(ch=='"')in_str=0;continue;}
+        if(ch=='"'){in_str=1;continue;}
+        if(ch=='{'||ch=='['){depth++;continue;}
+        if(ch=='}'||ch==']'){
+            if(depth<=0)return 0;
+            if(--depth==0){p++;break;}
+        }
+    }
+    if(depth!=0)return 0;
+    while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;
+    return *p==0;
+}
+static int http_body_shape_ok(VSProtocolKind proto,const char *resp){
+    if(!resp||!*resp)return 0;
+    if(strstr(resp,"\"type\":\"error\"")||strstr(resp,"\"type\": \"error\""))return 1;
+    if(strstr(resp,"\"error\":"))return 1;
+    if(!json_document_complete(resp))return 0;
+    switch(proto){
+        case VS_PROTOCOL_ANTHROPIC:return strstr(resp,"\"content\"")!=NULL;
+        case VS_PROTOCOL_GEMINI:return strstr(resp,"\"candidates\"")!=NULL;
+        case VS_PROTOCOL_OPENAI:
+        default:return strstr(resp,"\"choices\"")!=NULL;
+    }
+}
 static char *extract_after(const char *json,const char *needle){const char *p=strstr(json,needle);if(!p)return 0;p+=strlen(needle);while(*p&&*p!='"')p++;if(*p=='"')p++;return json_unescape_string(p);}
 static char *extract_string_field(const char *json,const char *key);
 static char *extract_text(const char *json){char *r;
@@ -262,9 +300,17 @@ static int append_openai_tool_call_directives(VSContext *c,const char *json,VSBu
     return count;
 }
 static char *extract_openai_answer(VSContext *c,const char *resp){
+    /* OpenAI/Gemini error body without choices: surface the API error message
+       like the Anthropic extractor does; extract_text() would otherwise fall
+       back to returning the raw error JSON as the answer. */
+    int has_tc=resp&&strstr(resp,"\"tool_calls\"")!=NULL;
+    if(resp&&!strstr(resp,"\"choices\"")&&strstr(resp,"\"error\":")){
+        char *m=extract_string_field(resp,"\"message\"");VSBuf e;
+        if(m){if(binit(&e,256)==0){badd(&e,"OpenAI-compatible API error: ");badd(&e,m);free(m);return bfinish(NULL,&e);}free(m);}
+        return dupstr("The provider returned an API error.");
+    }
     /* With tool_calls but no message content, extract_text() would leak raw
        JSON into the answer; start from an empty text part in that case. */
-    int has_tc=resp&&strstr(resp,"\"tool_calls\"")!=NULL;
     char *out=(has_tc&&!strstr(resp,"\"content\":\"")&&!strstr(resp,"\"content\": \""))?NULL:extract_text(resp);
     if(has_tc){
         VSBuf b;
@@ -1044,6 +1090,12 @@ static char *vs_chat_impl(VSContext *c,const char *user){
         if(resp)vs_trace(c,"http-result","provider response received");
         free(u);free(body);free(sys);
         if(!resp)return dupstr(vs_cancel_requested(c)?"Stopped by user.":"HTTP request failed");
+        if(!http_body_shape_ok(c->provider.protocol,resp)){
+            char tb[192];int trunc=(int)strlen(resp)>0&&resp[strlen(resp)-1]!='}';
+            snprintf(tb,sizeof(tb),"malformed provider response (HTTP %ld, %zu bytes%s); treating as a provider error",status,strlen(resp),trunc?", body appears truncated":"");
+            vs_trace(c,"malformed-response",tb);free(resp);
+            return dupstr("The provider returned a malformed or truncated response. Check the gateway and network, then retry.");
+        }
         capture_usage(c,resp);out=c->provider.protocol==VS_PROTOCOL_ANTHROPIC?extract_anthropic_answer(c,resp):extract_openai_answer(c,resp);trace_output_reasoning(c,resp,out);free(resp);return out;
     }
 
@@ -1136,6 +1188,12 @@ static char *vs_chat_impl(VSContext *c,const char *user){
     }
     free(endpoint);free(body);free(sys);
     if(!resp)return dupstr(vs_cancel_requested(c)?"Stopped by user.":"HTTP request failed");
+    if(!http_body_shape_ok(c->provider.protocol,resp)){
+        char tb[192];int trunc=(int)strlen(resp)>0&&resp[strlen(resp)-1]!='}';
+        snprintf(tb,sizeof(tb),"malformed provider response (HTTP %ld, %zu bytes%s); treating as a provider error",status,strlen(resp),trunc?", body appears truncated":"");
+        vs_trace(c,"malformed-response",tb);free(resp);
+        return dupstr("The provider returned a malformed or truncated response. Check the gateway and network, then retry.");
+    }
     capture_usage(c,resp);out=c->provider.protocol==VS_PROTOCOL_ANTHROPIC?extract_anthropic_answer(c,resp):extract_openai_answer(c,resp);
     maybe_hint_native_tools_rejection(c,resp,&out);
     if(out&&*out){const char *q=out;while(*q==' '||*q=='\t'||*q=='\n'||*q=='\r')q++;if(!*q){free(out);out=NULL;}}
