@@ -823,6 +823,28 @@ static int parse_plan_marker(VSContext *c,const char *answer)
     return -1;           /* invalid proposal */
 }
 
+/* Batch workers must not inherit the platform default thread stack: on
+   macOS that is only 512 KiB, while the tool dispatch path reserves large
+   per-branch frames (multi-hundred-KiB glob result arrays and graph
+   structs) and directory walks recurse per level.  Workers that ran out of
+   stack died on the guard page — observed live as zsh "bus error" (SIGBUS)
+   in long batches.  Give every worker a main-thread-class 8 MiB stack.
+   Falls back to the platform default when the size cannot be honoured. */
+#define VS_WORKER_STACK_SIZE (8UL*1024UL*1024UL)
+static int start_batch_worker(pthread_t *t,void *(*fn)(void *),void *arg)
+{
+    pthread_attr_t attr;
+    int rc;
+    if(pthread_attr_init(&attr)!=0)return pthread_create(t,NULL,fn,arg);
+    if(pthread_attr_setstacksize(&attr,(size_t)VS_WORKER_STACK_SIZE)!=0){
+        pthread_attr_destroy(&attr);
+        return pthread_create(t,NULL,fn,arg);
+    }
+    rc=pthread_create(t,&attr,fn,arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
 /* Run independent delegated tasks at once. Non-subagent batches retain
    their original ordered execution semantics. */
 typedef struct { VSContext *parent; char *task; char *result; pthread_t thread; int started; } ParallelSubagent;
@@ -847,7 +869,7 @@ static char *parallel_subagent_batch(VSContext *c,const char *answer,int total)
         if(!jobs[i].task)goto cleanup;
     }
     for(i=0;i<total;i++){
-        if(!pthread_create(&jobs[i].thread,NULL,parallel_subagent_worker,&jobs[i]))jobs[i].started=1;
+        if(!start_batch_worker(&jobs[i].thread,parallel_subagent_worker,&jobs[i]))jobs[i].started=1;
         else jobs[i].result=dupstr("ERROR: unable to start subagent thread");
     }
     for(i=0;i<total;i++)if(jobs[i].started)pthread_join(jobs[i].thread,NULL);
@@ -909,7 +931,7 @@ static char *parallel_readonly_batch(VSContext *c,const char *answer,int total)
         jobs[i].c=c;
     }
     for(i=0;i<total;i++){
-        if(!pthread_create(&jobs[i].thread,NULL,parallel_tool_worker,&jobs[i]))jobs[i].started=1;
+        if(!start_batch_worker(&jobs[i].thread,parallel_tool_worker,&jobs[i]))jobs[i].started=1;
         else jobs[i].result=execute_tool(c,jobs[i].directive,&jobs[i].confirmed); /* serial fallback */
     }
     for(i=0;i<total;i++)if(jobs[i].started)pthread_join(jobs[i].thread,NULL);
