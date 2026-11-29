@@ -489,7 +489,7 @@ test-phase9:
 test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation test-trace-concurrency
 
 # No X11, but these targets link libcurl and libcrypto.
-test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed
+test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed
 
 test-headless: test-basic test-headless-deps
 
@@ -497,3 +497,7 @@ test-headless: test-basic test-headless-deps
 test-optional: test-computer-use
 
 test: test-headless
+
+test-agent-auto-plan-rearm:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_auto_plan_rearm_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-auto-plan-rearm-test
+	/tmp/vibesolaris-agent-auto-plan-rearm-test

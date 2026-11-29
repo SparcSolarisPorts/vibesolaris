@@ -62,6 +62,18 @@ static int inspection_request(const char *s){
     if(!s)return 0;for(i=0;k[i];i++)if(ascii_contains_ci(s,k[i]))return 1;return 0;
 }
 static int should_auto_continue(const char *original,const char *answer){if(!execution_intent(original)||!prospective_language(answer))return 0;if(ascii_contains_ci(answer,"if you want")||ascii_contains_ci(answer,"if you'd like"))return 0;return 1;}
+/* Bare confirmations the user sends to nudge a stuck turn along.  These
+   carry no task content of their own, so a turn that ends after one without
+   executing anything has made no progress and the next turn must re-open
+   with directives rather than more narration. */
+static int confirmation_intent(const char *s){
+    static const char *k[]={"ok","okay","approve","approved","yes","go ahead","proceed","continue","keep going","carry on","do it","do that","please continue","please proceed","go on","resume",0};
+    char *q;size_t n;int i,rc=0;if(!s)return 0;n=strlen(s);if(!n||n>64)return 0;q=(char*)malloc(n+3);if(!q)return 0;q[0]=' ';memcpy(q+1,s,n);q[n+1]=' ';q[n+2]=0;
+    for(i=0;k[i];i++){size_t kl=strlen(k[i]);char *p=q;
+        while((p=strstr(p,k[i]))!=NULL){if((p==q||p[-1]==' '||p[-1]=='.'||p[-1]==','||p[-1]=='!')&&(p[kl]==' '||p[kl]=='.'||p[kl]==','||p[kl]=='!'||p[kl]==0)){rc=1;break;}p++;}
+        if(rc)break;}
+    free(q);return rc;
+}
 static char *strip_marker(const char *s,const char *marker){const char *p;char *o;size_t a,b;if(!s)return dupstr("");p=strstr(s,marker);if(!p)return dupstr(s);a=(size_t)(p-s);b=strlen(p+strlen(marker));o=(char*)malloc(a+b+1);if(!o)return 0;memcpy(o,s,a);memcpy(o+a,p+strlen(marker),b+1);return o;}
 
 /* ---------- bounded autonomous-turn working memory ---------- */
@@ -999,12 +1011,29 @@ static int split_phase_completions(VSContext *c,char *ans,int *batch_count,char 
    and auto-accept it, the same way an explicitly proposed plan would be. */
 static int synthesize_implicit_plan(VSContext *c){
     VSTaskRecord t;char title[VS_PLAN_TITLE_MAX];
+    int rc;
     if(!c)return 0;
     memset(&t,0,sizeof t);
     t.id=1;t.status=VS_TASK_READY;
     snprintf(t.title,sizeof t.title,"%s","Execute the proposed actions");
     snprintf(title,sizeof title,"%s","Auto plan: proposed actions");
-    if(vs_workflow_set_plan(&c->workflow,title,&t,1)!=0)return 0;
+    rc=vs_workflow_set_plan(&c->workflow,title,&t,1);
+    if(rc==1){
+        /* The stored plan is byte-identical to the implicit one and was
+           already accepted (set_plan intentionally keeps old state and
+           reports "unchanged").  This happens once the implicit plan's
+           single task has completed and the phase flipped to COMPLETED:
+           authorized() then goes false and the next side-effecting batch
+           lands here.  Failing the synthesis used to dead-end Auto mode
+           with "no plan is pending" even though a plan existed — the user
+           then had to re-prompt repeatedly.  Re-arm the stored plan
+           instead: reset its task and return to the DOING phase. */
+        c->workflow.tasks[0].status=VS_TASK_READY;
+        c->workflow.current_task_id=1;
+        c->workflow.phase=VS_WORKFLOW_DOING;
+        return 1;
+    }
+    if(rc!=0)return 0;
     if(vs_workflow_accept(&c->workflow)!=0)return 0;
     return 1;
 }
@@ -1088,7 +1117,7 @@ char *vs_agent_turn(VSContext *c,const char *user){
        without executing anything, so this turn must open with concrete,
        well-formed tool calls rather than more announcements. */
     if(c->agent_stalled_on_narration||c->agent_stalled_on_malformed){static const char stall_guide[]=
-        "RESUME DISCIPLINE: the previous turn stopped without completing work — responses contained narration only and/or repeatedly malformed directives, so nothing executed. Do NOT announce what you will do. Open this turn with the concrete directive(s) for the pending work, e.g. [[VS_TOOL read path=\"<file>\" start_line=\"1\" max_lines=\"200\"]] or [[VS_TOOL run task_id=\"<id>\" cmd=\"<command>\"]]; every attribute must be name=\"value\", each side-effecting directive names task_id=\"<id>\" from the accepted plan, and you keep issuing directives until the task is done or you emit [[VS_FINAL]].";
+        "RESUME DISCIPLINE: the previous turn stopped without completing work — responses contained narration only, malformed directives, or side-effecting tools were withheld for lack of an accepted plan, so nothing executed. Do NOT announce what you will do. If no plan is currently accepted, first emit [[VS_PLAN title=\"...\" tasks=\"id|title;id|title\"]] to propose one. Then open this turn with the concrete directive(s) for the pending work, e.g. [[VS_TOOL read path=\"<file>\" start_line=\"1\" max_lines=\"200\"]] or [[VS_TOOL run task_id=\"<id>\" cmd=\"<command>\"]]; every attribute must be name=\"value\", each side-effecting directive names task_id=\"<id>\" from the accepted plan, and you keep issuing directives until the task is done or you emit [[VS_FINAL]].";
         size_t z=strlen(prompt)+sizeof(stall_guide)+8;char *np=(char*)malloc(z);
         c->agent_stalled_on_narration=0;c->agent_stalled_on_malformed=0;
         if(!np){free(prompt);free(task_anchor);free(original);return dupstr("out of memory");}
@@ -1267,6 +1296,10 @@ char *vs_agent_turn(VSContext *c,const char *user){
                 } else {
                     vs_trace(c,"approval-blocked","side-effecting directive withheld until the user accepts a proposed plan");
                     free(ans);ans=dupstr("Plan approval is required before side-effecting tools can run, but no plan is pending. Re-issue the request so the agent proposes one with [[VS_PLAN ...]], review it with /plan, then use /plan accept; or switch to Auto mode to have plans accepted automatically.");
+                    /* Arm the resume reminder so a follow-up nudge ("ok",
+                       "continue", ...) re-opens with a plan proposal instead
+                       of another narration-only dead turn. */
+                    c->agent_stalled_on_narration=1;
                     break;
                 }
             }
@@ -1320,7 +1353,7 @@ char *vs_agent_turn(VSContext *c,const char *user){
                 if(!ans){vs_trace(c,"memory-error","could not allocate empty-completion failure report");break;}
                 break;
             }
-            if(execution_mode||actual_tool_seen||(c->workflow.mode==VS_MODE_AUTO&&prospective_language(ans))){
+            if(execution_mode||actual_tool_seen||confirmation_intent(original)||(c->workflow.mode==VS_MODE_AUTO&&prospective_language(ans))){
                 plan_continues++;no_progress++;
                 /* Surface what the model actually said, truncated, so the
                    user can see why the round made no progress. */
@@ -1341,7 +1374,12 @@ char *vs_agent_turn(VSContext *c,const char *user){
                 }
                 snprintf(step,sizeof(step),"execution response had no directive/final marker; continuing (%d/%d) before the turn stops",no_progress,VS_MAX_NO_MARKER_RECOVERIES);vs_trace(c,"auto-continue",step);agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);next=no_marker_recovery_prompt(task_anchor,ans,no_progress,c->agent_checkpoint);free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate no-marker recovery prompt");break;}continue;}
             if(plan_continues<(c->workflow.mode==VS_MODE_AUTO?VS_MAX_PLAN_CONTINUES*2:VS_MAX_PLAN_CONTINUES)&&should_auto_continue(original,ans)){plan_continues++;snprintf(step,sizeof(step),"planning-only response detected; continuing (%d/%d)",plan_continues,c->workflow.mode==VS_MODE_AUTO?VS_MAX_PLAN_CONTINUES*2:VS_MAX_PLAN_CONTINUES);vs_trace(c,"auto-continue",step);agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);next=continuation_prompt(task_anchor,0,1,c->agent_checkpoint);free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate continuation prompt");break;}continue;}
-            vs_trace(c,"agent","completed informational turn without tool work");break;
+            vs_trace(c,"agent","completed informational turn without tool work");
+            /* The user asked for work (or nudged a stuck turn) and nothing
+               executed: arm the resume reminder so the next message starts
+               directive-first instead of looping narration-only turns. */
+            if(execution_mode||confirmation_intent(original))c->agent_stalled_on_narration=1;
+            break;
         }
         plan_continues=0;actual_tool_seen=1;execution_mode=1;if(!vs_workflow_authorized(&c->workflow))explore_rounds++;if(vs_cancel_requested(c)){cancelled=1;vs_trace(c,"cancel","agent turn stopped before tool action");break;}
         {char *sig=directive_signature(ans);if(sig&&last_directives&&!strcmp(sig,last_directives)){free(sig);vs_trace(c,"no-progress","same tool directive repeated after its previous result; refusing to execute it again");result=dupstr("ERROR: this exact directive batch was already executed in this turn and its result is shown above; it was not run again. Continue with a different concrete action, VS_NEED_USER for a genuine blocker, or VS_FINAL when complete.");if(!result){vs_trace(c,"memory-error","could not allocate refusal result");break;}vs_trace(c,"tool-output",result);free(last_tool_result);last_tool_result=dupstr(result);agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);next=continuation_prompt(task_anchor,result,0,c->agent_checkpoint);free(result);free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate next tool-round prompt");break;}continue;}if(sig){free(last_directives);last_directives=sig;}}
