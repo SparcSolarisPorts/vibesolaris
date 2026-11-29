@@ -1294,8 +1294,20 @@ char *vs_agent_turn(VSContext *c,const char *user){
                     tool=ans?strstr(ans,"[[VS_TOOL "):NULL;
                     mcp=ans?strstr(ans,"[[VS_MCP "):NULL;
                 } else {
+                    char blocked[1152];
                     vs_trace(c,"approval-blocked","side-effecting directive withheld until the user accepts a proposed plan");
-                    free(ans);ans=dupstr("Plan approval is required before side-effecting tools can run, but no plan is pending. Re-issue the request so the agent proposes one with [[VS_PLAN ...]], review it with /plan, then use /plan accept; or switch to Auto mode to have plans accepted automatically.");
+                    if(c->workflow.task_count>0&&c->workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT)
+                        snprintf(blocked,sizeof(blocked),
+                            "Side-effecting tools are blocked because the proposed plan \"%s\" (%d task(s)) is still awaiting your approval. Review it with /plan, then run /plan accept and ask the agent to continue; the withheld directive(s) will then execute. Or switch to Auto mode (/mode auto) to have plans accepted automatically.",
+                            c->workflow.title,c->workflow.task_count);
+                    else if(c->workflow.task_count>0&&c->workflow.phase==VS_WORKFLOW_COMPLETED)
+                        snprintf(blocked,sizeof(blocked),
+                            "Side-effecting tools are blocked because the previous plan \"%s\" has completed. Re-issue the request so the agent proposes a fresh plan with [[VS_PLAN ...]] (review with /plan, accept with /plan accept), or switch to Auto mode (/mode auto) to have plans accepted automatically.",
+                            c->workflow.title);
+                    else
+                        snprintf(blocked,sizeof(blocked),
+                            "Plan approval is required before side-effecting tools can run, but no plan is pending. Re-issue the request so the agent proposes one with [[VS_PLAN ...]], review it with /plan, then use /plan accept; or switch to Auto mode (/mode auto) to have plans accepted automatically.");
+                    free(ans);ans=dupstr(blocked);
                     /* Arm the resume reminder so a follow-up nudge ("ok",
                        "continue", ...) re-opens with a plan proposal instead
                        of another narration-only dead turn. */

@@ -43,6 +43,9 @@ char *vs_chat(VSContext*c,const char*prompt){
     /* Turn 3: narration-only answer to a bare "ok" nudge. */
     if(chats==6)return d("Investigating the repository state before proceeding with the next step of the work.");
     if(chats==7)return d("[[VS_FINAL]]nothing further to do");
+    /* Turn 4 (plan mode): model jumps straight to a side-effecting tool
+       while a proposal awaits acceptance. */
+    if(chats==8)return d("[[VS_TOOL write path=\"c.txt\" content=\"three\"]]");
     return d("[[VS_FINAL]]unexpected chat");}
 
 /* ---- stubs (same set as agent_plan_deferral_test.c) ---- */
@@ -111,6 +114,19 @@ int main(void){
     out=vs_agent_turn(&c,"ok");
     CHECK(out&&!strcmp(out,"nothing further to do"),"narration-only answer to a confirmation is recovered, not final");
     CHECK(chats==7,"the recovery consumed exactly the scripted follow-up response");
+    free(out);
+
+    /* Turn 4: in Plan mode with a proposal awaiting acceptance, a
+       side-effecting batch is withheld and the message must name the plan
+       and the exact acceptance steps. */
+    c.workflow.mode=VS_MODE_PLAN;
+    {VSTaskRecord t2;char title2[VS_PLAN_TITLE_MAX];
+     memset(&t2,0,sizeof t2);t2.id=7;snprintf(t2.title,sizeof t2.title,"Pending human review");
+     snprintf(title2,sizeof title2,"Human review plan");
+     vs_workflow_set_plan(&c.workflow,title2,&t2,1); /* not accepted: AWAITING_ACCEPT */}
+    out=vs_agent_turn(&c,"make the third change");
+    CHECK(out&&strstr(out,"Human review plan"),"blocked message names the pending plan");
+    CHECK(out&&strstr(out,"/plan accept"),"blocked message gives the exact acceptance step");
     free(out);
 
     if(fails){printf("Result: %d test(s) failed\n",fails);return 1;}
