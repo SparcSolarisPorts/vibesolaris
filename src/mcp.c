@@ -10,6 +10,7 @@
 #include <sys/select.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
 
 #define VS_MCP_VERSION "2026-07-28"
 #define VS_MCP_LEGACY_VERSION "2025-11-25"
@@ -22,6 +23,22 @@ static void mcopy(char *d,size_t c,const char *s){size_t n;if(!d||c==0)return;if
 static int mb_init(MBuf *b,size_t c){b->p=(char*)malloc(c);if(!b->p)return -1;b->p[0]=0;b->n=0;b->cap=c;return 0;}
 static int mb_addn(MBuf *b,const char *s,size_t n){char *p;size_t c;if(b->n+n+1>b->cap){c=b->cap?b->cap:1024;while(b->n+n+1>c)c*=2;p=(char*)realloc(b->p,c);if(!p)return -1;b->p=p;b->cap=c;}memcpy(b->p+b->n,s,n);b->n+=n;b->p[b->n]=0;return 0;}
 static int mb_add(MBuf *b,const char *s){return mb_addn(b,s,strlen(s));}
+
+/* The trace store (c->trace[]/trace_count/trace_bytes) is shared mutable
+   state: appends happen on the agent thread AND on parallel batch worker
+   threads (web_search/web_fetch trace from workers, permission/Auto-Mode
+   denials trace from the pre-check, subagent traces forward into the parent
+   from subagent threads), while the TUI/GUI render loops read it.  A single
+   global mutex guards every access.  It must NOT be held while invoking the
+   trace_callback: subagent forwarding re-enters vs_trace() on the parent,
+   which would self-deadlock, and front-end callbacks take their own UI
+   locks.  PTHREAD_MUTEX_INITIALIZER keeps this copy-safe: subagent child
+   contexts are created by memcpy()ing the parent VSContext, so a mutex
+   embedded in the struct would be copied (undefined behaviour). */
+static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void vs_trace_lock(void){pthread_mutex_lock(&trace_lock);}
+void vs_trace_unlock(void){pthread_mutex_unlock(&trace_lock);}
 
 static void trace_drop_oldest(VSContext *c)
 {
@@ -40,16 +57,19 @@ static void trace_drop_oldest(VSContext *c)
 
 void vs_trace(VSContext *c,const char *kind,const char *detail)
 {
-    int step;
+    int step=0;
     size_t bytes;
     char *copy;
     const char *k=kind?kind:"step", *d=detail?detail:"";
     if(!c)return;
     /* Live front ends decide independently how much to paint. The retained trace
        is also bounded per event so a huge prompt/compiler dump cannot quietly
-       consume tens of MiB after the UI has already hidden it. */
+       consume tens of MiB after the UI has already hidden it.
+       The callback runs OUTSIDE trace_lock (see trace_lock comment above). */
     if(c->trace_callback){
+        pthread_mutex_lock(&trace_lock);
         step=(int)(c->trace_dropped+(unsigned long)c->trace_count+1UL);
+        pthread_mutex_unlock(&trace_lock);
         c->trace_callback(c->trace_callback_data,step,k,d);
     }
     bytes=strlen(d);
@@ -57,14 +77,16 @@ void vs_trace(VSContext *c,const char *kind,const char *detail)
     else copy=mdup(d);
     if(!copy)return;
     bytes=strlen(copy);
+    pthread_mutex_lock(&trace_lock);
     while(c->trace_count>=VS_MAX_TRACE || (c->trace_count>0 && c->trace_bytes+bytes+1>(size_t)VS_MAX_TRACE_BYTES))trace_drop_oldest(c);
     mcopy(c->trace[c->trace_count].kind,sizeof(c->trace[c->trace_count].kind),k);
     c->trace[c->trace_count].detail=copy;
     c->trace[c->trace_count].bytes=bytes+1;
     c->trace_bytes+=bytes+1;
     c->trace_count++;
+    pthread_mutex_unlock(&trace_lock);
 }
-void vs_trace_clear(VSContext *c){int i;if(!c)return;for(i=0;i<c->trace_count;i++)free(c->trace[i].detail);memset(c->trace,0,sizeof(c->trace));c->trace_count=0;c->trace_dropped=0;c->trace_bytes=0;}
+void vs_trace_clear(VSContext *c){int i;if(!c)return;pthread_mutex_lock(&trace_lock);for(i=0;i<c->trace_count;i++)free(c->trace[i].detail);memset(c->trace,0,sizeof(c->trace));c->trace_count=0;c->trace_dropped=0;c->trace_bytes=0;pthread_mutex_unlock(&trace_lock);}
 void vs_set_trace_callback(VSContext *c,VSTraceCallback callback,void *userdata){if(!c)return;c->trace_callback=callback;c->trace_callback_data=userdata;}
 void vs_set_stream_callback(VSContext *c,VSHTTPChunkCallback callback,void *userdata){if(!c)return;c->stream_callback=callback;c->stream_callback_data=userdata;}
 

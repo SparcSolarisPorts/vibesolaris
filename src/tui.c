@@ -770,6 +770,7 @@ static void print_trace(const VSContext *c)
 {
     int i;
     if(!c || c->trace_count<=0){warnf("(no activity trace yet)\n");return;}
+    vs_trace_lock();
     for(i=0;i<c->trace_count;i++){
         const char *col=trace_colour(c->trace[i].kind);
         if(tui_colour)fputs(col,stdout);
@@ -778,6 +779,7 @@ static void print_trace(const VSContext *c)
         if(tui_colour)fputs(T_RESET,stdout);
     }
     if(c->trace_dropped)warnf("... %lu older trace events dropped\n",c->trace_dropped);
+    vs_trace_unlock();
 }
 
 static void help(void)

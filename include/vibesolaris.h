@@ -1288,6 +1288,10 @@ void vs_refresh_cache_key(VSContext *ctx);
 
 void vs_trace(VSContext *ctx, const char *kind, const char *detail);
 void vs_trace_clear(VSContext *ctx);
+/* Readers that iterate ctx->trace[] must bracket the loop with these: the
+   store is appended (and trimmed, freeing entries) from worker threads. */
+void vs_trace_lock(void);
+void vs_trace_unlock(void);
 void vs_set_trace_callback(VSContext *ctx, VSTraceCallback callback, void *userdata);
 void vs_set_stream_callback(VSContext *ctx, VSHTTPChunkCallback callback, void *userdata);
 void vs_cancel_request(VSContext *ctx);

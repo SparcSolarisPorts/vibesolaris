@@ -1257,8 +1257,10 @@ static void trace_summary(const VSContext *c, char *out, size_t cap)
 {
     int i, models, tools, mcps, errors; unsigned long steps;
     models=tools=mcps=errors=0;if(!out||cap==0)return;if(!c){snprintf(out,cap,"Activity");return;}
+    vs_trace_lock();
     for(i=0;i<c->trace_count;i++){const char *k=c->trace[i].kind;if(!strcmp(k,"model-request"))models++;else if(!strcmp(k,"tool-read")||!strcmp(k,"tool-run")||!strcmp(k,"tool-write")||!strcmp(k,"tool-image")||!strcmp(k,"tool-output")||!strcmp(k,"tool-batch"))tools++;else if(!strcmp(k,"mcp-call"))mcps++;if(strstr(k,"error"))errors++;}
     steps=(unsigned long)c->trace_count+c->trace_dropped;
+    vs_trace_unlock();
     if(errors>0)snprintf(out,cap,"Activity  |  %lu steps  |  %d model  |  %d tool  |  %d MCP  |  %d error%s",steps,models,tools,mcps,errors,errors==1?"":"s");
     else snprintf(out,cap,"Activity  |  %lu steps  |  %d model  |  %d tool  |  %d MCP",steps,models,tools,mcps);
 }
@@ -1513,10 +1515,12 @@ static void draw_sidebar(App *a)
 
     if (!a->worker_busy && !sidebar_compact(a) && a->height > y + 205) {
         ty=y+140;draw_text(a,a->small,a->c.muted,margin+4,ty,"ACTIVITY");
+        vs_trace_lock();
         for(ti=maxi(0,a->ctx.trace_count-5);ti<a->ctx.trace_count;ti++){
             ty+=18;snprintf(b,sizeof(b),"%s: %.90s",a->ctx.trace[ti].kind,a->ctx.trace[ti].detail?a->ctx.trace[ti].detail:"");
             draw_ellipsis(a,a->small,a->c.text,margin+4,ty,sbw-(margin+4)*2,b);
         }
+        vs_trace_unlock();
     }
     if (a->height > y + 120) {
         if(a->worker_busy){
