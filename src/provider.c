@@ -89,10 +89,35 @@ static char *extract_text(const char *json){char *r;
     if((r=extract_after(json,"\"content\":")))return r;
     return dupstr(json);
 }
+/* Anthropic-compatible gateways (DeepSeek, OpenRouter, ...) answer rejected
+   requests with an error envelope like
+   {"error":{"code":"bad_request","type":"invalid_request_error","msg":"..."}}
+   and no "content" array.  A real completion always carries "content", so
+   the shape test is safe.  Without this the raw JSON leaks into the transcript
+   as if the model had said it, and history poisoning follows. */
+static int anthropic_error_envelope(const char *json){
+    return json&&strstr(json,"\"error\":")&&!strstr(json,"\"content\"");
+}
+static char *anthropic_envelope_error(const char *json){
+    char *code=extract_string_field(json,"\"code\"");
+    char *msg=extract_string_field(json,"\"msg\"");
+    VSBuf e;
+    if(!msg)msg=extract_string_field(json,"\"messsage\"");
+    if(!msg)msg=extract_string_field(json,"\"message\"");
+    if(!msg)msg=extract_string_field(json,"\"type\"");
+    if(binit(&e,256)!=0){free(code);free(msg);return dupstr("The provider returned an API error.");}
+    badd(&e,"Anthropic API error");
+    if(code&&*code){badd(&e," (");badd(&e,code);badd(&e,")");}
+    badd(&e,": ");
+    badd(&e,(msg&&*msg)?msg:"the gateway rejected the request");
+    free(code);free(msg);
+    return bfinish(NULL,&e);
+}
 static char *extract_anthropic_text(VSContext *c,const char *json){
     const char *p,*end;VSBuf b;int found=0;
     char *message;
     if(!json)return NULL;
+    if(anthropic_error_envelope(json))return anthropic_envelope_error(json);
     if(strstr(json,"\"type\":\"error\"")||strstr(json,"\"type\": \"error\"")||strstr(json,"\"type\":\"api_error\"")||strstr(json,"\"type\": \"api_error\"")){
         message=extract_string_field(json,"\"message\"");
         if(message){VSBuf e;if(binit(&e,256)==0){badd(&e,"Anthropic API error: ");badd(&e,message);free(message);return bfinish(NULL,&e);}free(message);}
@@ -1155,6 +1180,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
            take this path.  Error/refusal bodies are left alone. */
         if(resp&&!strstr(resp,"\"type\":\"text\"")&&!strstr(resp,"\"type\":\"tool_use\"")
            &&!strstr(resp,"\"type\":\"error\"")&&!strstr(resp,"\"stop_reason\":\"refusal\"")
+           &&!anthropic_error_envelope(resp)
            &&!c->thinking_disabled_ignored){
             char *resp2=0;long st2=0;
             free(body);body=build_claude_body(c,sys,user,0,1);

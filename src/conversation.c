@@ -38,24 +38,65 @@ static void conversation_mkdir(char *dir, size_t cap)
 
 static char *dupstr(const char *s){size_t n=s?strlen(s):0;char *p=(char*)malloc(n+1);if(!p)return NULL;if(n)memcpy(p,s,n);p[n]=0;return p;}
 
-/* Self-contained JSON string escaper (same output as vs_json_escape in
-   util.c, but conversation.c must link without util.o in the agent tests). */
-static char *conv_json_escape(const char *s){
-    size_t i,n=2,cap; char *o,*p;
+/* Validate the UTF-8 sequence starting at s[i]; mirrors util.c. conversation.c
+   must link without util.o in the agent tests, so this stays self-contained. */
+static int conv_utf8_seq_valid(const unsigned char *s,size_t n,size_t i,size_t *adv){
+    unsigned char c=s[i];size_t need,j;unsigned long cp;
+    if(c<0x80){*adv=1;return 1;}
+    if(c>=0xC2&&c<=0xDF){need=1;cp=c&0x1F;}
+    else if(c>=0xE0&&c<=0xEF){need=2;cp=c&0x0F;}
+    else if(c>=0xF0&&c<=0xF4){need=3;cp=c&0x07;}
+    else return 0;
+    if(i+need>=n)return 0;
+    for(j=1;j<=need;j++){
+        if((s[i+j]&0xC0)!=0x80)return 0;
+        cp=(cp<<6)|(unsigned long)(s[i+j]&0x3F);
+    }
+    if(need==1){if(cp<0x80)return 0;}
+    else if(need==2){if(cp<0x800||cp>0xFFFF||(cp>=0xD800&&cp<=0xDFFF))return 0;}
+    else{if(cp<0x10000||cp>0x10FFFF)return 0;}
+    *adv=need+1;return 1;
+}
+static char *conv_utf8_sanitize(const char *s){
+    size_t i=0,n,adv,used=0;char *o;
+    static const char rep[4]={(char)0xEF,(char)0xBF,(char)0xBD,0};
     if(!s)return dupstr("");
-    for(i=0;s[i];i++) n += (s[i]=='"'||s[i]=='\\'||s[i]=='\n'||s[i]=='\r'||s[i]=='\t')?2:1;
-    cap=n+1;o=(char*)malloc(cap);if(!o)return NULL;p=o;
+    n=strlen(s);
+    o=(char*)malloc(3*n+1);if(!o)return NULL;
+    while(i<n){
+        if(((unsigned char)s[i])<0x80){o[used++]=s[i++];continue;}
+        if(conv_utf8_seq_valid((const unsigned char*)s,n,i,&adv)){memcpy(o+used,s+i,adv);used+=adv;i+=adv;}
+        else{memcpy(o+used,rep,3);used+=3;i++;}
+    }
+    o[used]=0;return o;
+}
+
+/* Self-contained JSON string escaper (same output as vs_json_escape in
+   util.c, but conversation.c must link without util.o in the agent tests).
+   Sanitizes invalid UTF-8 and escapes raw C0 control bytes as \u00XX: strict
+   gateways reject either in a request body, and a persisted conversation
+   carrying such bytes would break every resumed request. */
+static char *conv_json_escape(const char *s){
+    size_t i,n=2,cap; char *o,*p,*cl;
+    if(!s)return dupstr("");
+    cl=conv_utf8_sanitize(s);if(!cl)return NULL;s=cl;
+    for(i=0;s[i];i++){unsigned char ch=(unsigned char)s[i];
+        n += (ch=='"'||ch=='\\'||ch=='\n'||ch=='\r'||ch=='\t')?2:(ch<0x20?6:1);}
+    cap=n+1;o=(char*)malloc(cap);if(!o){free(cl);return NULL;}p=o;
     for(i=0;s[i];i++){
-        switch(s[i]){
+        unsigned char ch=(unsigned char)s[i];
+        switch(ch){
             case '"': *p++='\\';*p++='"';break;
             case '\\':*p++='\\';*p++='\\';break;
             case '\n':*p++='\\';*p++='n';break;
             case '\r':*p++='\\';*p++='r';break;
             case '\t':*p++='\\';*p++='t';break;
-            default:*p++=s[i];
+            default:
+                if(ch<0x20){static const char hexd[]="0123456789abcdef";*p++='\\';*p++='u';*p++='0';*p++='0';*p++=hexd[ch>>4];*p++=hexd[ch&15];}
+                else *p++=s[i];
         }
     }
-    *p=0;return o;
+    *p=0;free(cl);return o;
 }
 
 /* Stable per-project conversation id: basename of the working directory plus

@@ -1,0 +1,115 @@
+/* SPDX-License-Identifier: Unlicense */
+/* Provider transport/API failures must not read as model narration.
+ *
+ * Regression for a live-session failure on a strict Anthropic-compatible
+ * gateway (DeepSeek): after the context got poisoned, EVERY provider
+ * request failed with HTTP 400 and the gateway's raw error JSON was
+ * misclassified as the model's narration:
+ *
+ *   [narration] {"error":{"msg":"请求参数有误...","code":"bad_request"...}}
+ *
+ * The turn then burned the no-marker recovery budget three rounds per turn,
+ * appended the raw error JSON to the persisted conversation history (so
+ * every later turn re-sent it), and stopped with the misleading
+ * "The agent stopped after 3 consecutive responses that contained no
+ * [[VS_TOOL]]..." message.  Every new user nudge ("ok", "continue") repeated
+ * the same doomed loop.
+ *
+ * Expected behaviour now:
+ *
+ * 1. A provider-failure answer is traced as [provider-error], retried
+ *    exactly once with the identical prompt, and — on a second failure —
+ *    the turn stops immediately with an actionable report naming /compact,
+ *    /rewind and /new.  It never enters the no-marker recovery path and the
+ *    error text never reaches the working history.
+ *
+ * 2. A single transient failure followed by a normal response proceeds
+ *    normally (the retry consumed exactly one extra model round).
+ */
+#include "vibesolaris.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int chats=0,fails=0;
+static char root[512];
+
+#define CHECK(c,m) do{ if(!(c)){fprintf(stderr,"FAIL: %s\n",m);fails++;} else printf("ok: %s\n",m);}while(0)
+
+static char *d(const char*s){size_t n=strlen(s);char*p=(char*)malloc(n+1);if(p)memcpy(p,s,n+1);return p;}
+
+char *vs_chat(VSContext*c,const char*prompt){
+    char b[1024];(void)c;(void)prompt;chats++;
+    if(chats==1)return d("Anthropic API error (bad_request): \xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x82\xe6\x95\xb0\xe6\x9c\x89\xe8\xaf\xaf gateway rejected the request body");
+    if(chats==2)return d("Anthropic API error (bad_request): \xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x82\xe6\x95\xb0\xe6\x9c\x89\xe8\xaf\xaf still rejected after retry");
+    /* Turn 2: one transient transport failure, then a normal directive. */
+    if(chats==3)return d("HTTP request failed");
+    if(chats==4)return d("[[VS_FINAL]]recovered after the transient failure");
+    return d("[[VS_FINAL]]unexpected chat");}
+
+/* ---- stubs (same set as agent_auto_plan_rearm_test.c) ---- */
+void vs_trace(VSContext*c,const char*k,const char*x){(void)c;(void)k;(void)x;}
+void vs_trace_clear(VSContext*c){(void)c;}
+void vs_trace_lock(void){}
+void vs_trace_unlock(void){}
+int vs_mcp_refresh_all(VSContext*c,int f){(void)c;(void)f;return 0;}
+char *vs_mcp_call(VSContext*c,const char*s,const char*t,const char*a){(void)c;(void)s;(void)t;(void)a;return d("mcp");}
+char *vs_mcp_list_resources(VSContext *ctx,const char *s){(void)ctx;(void)s;return d("{\"resources\":[]}");}
+char *vs_mcp_read_resource(VSContext *ctx,const char *s,const char *u){(void)ctx;(void)s;(void)u;return d("resource");}
+char *vs_compact_text_limit(const char*s,size_t z,const char*r){size_t n;if(!s)return d("");(void)r;n=strlen(s);if(n<=z)return d(s);{char*p=(char*)malloc(z+1);memcpy(p,s,z);p[z]=0;return p;}}
+void vs_history_add(VSContext*c,const char*r,const char*x){(void)c;(void)r;(void)x;}
+char *vs_cached_read_file(VSContext*c,const char*p){(void)c;(void)p;return NULL;}
+int vs_attach(VSContext*c,const char*p){(void)c;(void)p;return 0;}
+int vs_is_image_path(const char*p){(void)p;return 1;}
+void vs_cache_invalidate(VSContext*c,const char*p){(void)c;(void)p;}
+int vs_write_file(const char*p,const char*t){(void)p;(void)t;return 0;}
+const char *vs_command_shell_name(void){return "/bin/sh";}
+char *vs_run_command_ctx(VSContext*c,const char*cmd,int*st){(void)c;(void)cmd;*st=0;return d("ok");}
+char *vs_run_command(const char*cmd,int*st){return vs_run_command_ctx(NULL,cmd,st);}
+int vs_cancel_requested(const VSContext*c){(void)c;return 0;}
+static char *stub_text(const char *s){return d(s);}
+char *vs_web_search(VSContext*c,const char*q,int n){(void)c;(void)q;(void)n;return stub_text("web");}
+char *vs_web_fetch(VSContext*c,const char*u,size_t n){(void)c;(void)u;(void)n;return stub_text("page");}
+int vs_graph_build(VSContext*c,const char*r,VSGraphMode m,VSGraph*g){(void)c;(void)r;if(g){memset(g,0,sizeof(*g));g->mode=m;}return 0;}
+char *vs_graph_summary(const VSGraph*g,int n){(void)g;(void)n;return stub_text("graph");}
+void vs_history_clear(VSContext *c){(void)c;}
+void vs_cache_clear(VSContext *c){(void)c;}
+char *vs_shell_quote(const char *s){const char *p;size_t n=2;char *o,*w;if(!s)s="";for(p=s;*p;p++)n+=(*p=='\'')?4:1;o=(char*)malloc(n+1);if(!o)return NULL;w=o;*w++='\'';for(p=s;*p;p++){if(*p=='\''){memcpy(w,"'\\''",4);w+=4;}else *w++=*p;}*w++='\'';*w=0;return o;}
+
+int main(void){
+    VSContext c;char*out;
+    setenv("VIBESOLARIS_AGENT_COMPACT_ROUNDS","0",1); /* deterministic scripted sequence */
+    snprintf(root,sizeof(root),"/tmp/vibesolaris-proverr-%ld",(long)getpid());
+    if(mkdir(root,0700)!=0)return 2;
+    if(chdir(root)!=0)return 2;
+
+    memset(&c,0,sizeof(c));
+    vs_workflow_init(&c.workflow);
+    c.workflow.mode=VS_MODE_AUTO;
+
+    /* Turn 1: the provider rejects the request twice in a row.  Before the
+       fix the turn ran the no-marker recovery (3+ model rounds), quoted
+       the raw error JSON back, and ended with the misleading no-marker
+       message; the error text also landed in the persisted history. */
+    out=vs_agent_turn(&c,"continue the binary format debugging");
+    CHECK(chats==2,"persistent provider failure costs exactly 2 model rounds (retry once, then stop)");
+    CHECK(out&&strstr(out,"rejected"),"turn report says the provider rejected the request");
+    CHECK(out&&(strstr(out,"/compact")||strstr(out,"/rewind")||strstr(out,"/new")),"turn report names concrete recovery commands");
+    CHECK(out&&!strstr(out,"no [[VS_TOOL]]"),"turn does not end with the misleading no-marker-limit message");
+    CHECK(out&&strstr(out,"bad_request"),"turn report carries the provider's error code for diagnosis");
+    CHECK(out&&!strstr(out,"\"error\""),"raw gateway error JSON never reaches the user-facing transcript");
+    free(out);
+
+    /* Turn 2: a single transient transport failure must retry silently and
+       then proceed normally with the next scripted response. */
+    out=vs_agent_turn(&c,"ok");
+    CHECK(chats==4,"transient failure retried once, then the turn proceeds");
+    CHECK(out&&strstr(out,"recovered after the transient failure"),"turn 2 completes via the post-retry response");
+    free(out);
+
+    if(fails){printf("Result: %d test(s) failed\n",fails);return 1;}
+    printf("Result: all tests passed\n");
+    return 0;
+}

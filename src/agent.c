@@ -95,7 +95,23 @@ static char *fallback_checkpoint(VSContext *c,const char *task){size_t cap=VS_AG
     q=vs_compact_text_limit(o,VS_AGENT_CHECKPOINT_MAX,"autonomous working-state checkpoint");free(o);return q;
 }
 
-static int bad_checkpoint(const char *s){if(!s||!*s)return 1;if(strstr(s,"[[VS_TOOL")||strstr(s,"[[VS_MCP")||strstr(s,"[[VS_FINAL")||strstr(s,"[[VS_NEED_USER"))return 1;if(!strncmp(s,"HTTP request failed",19)||!strncmp(s,"provider error",14)||!strncmp(s,"No API",6)||!strncmp(s,"The provider returned an empty response",39))return 1;return 0;}
+static int bad_checkpoint(const char *s){if(!s||!*s)return 1;if(strstr(s,"[[VS_TOOL")||strstr(s,"[[VS_MCP")||strstr(s,"[[VS_FINAL")||strstr(s,"[[VS_NEED_USER"))return 1;if(!strncmp(s,"HTTP request failed",19)||!strncmp(s,"provider error",14)||!strncmp(s,"No API",6)||!strncmp(s,"The provider returned an empty response",39))return 1;
+    /* A failed compaction round surfaces as an API/transport error string;
+       storing it as the checkpoint would re-send it inside every later
+       prompt and, worse, look like a legitimate working state. */
+    if(!strncmp(s,"Anthropic API error",19)||!strncmp(s,"OpenAI-compatible API error",27)||!strncmp(s,"The provider returned an API error.",35)||!strncmp(s,"The provider returned a malformed",31))return 1;
+    return 0;}
+/* Transport- and API-level failures returned by vs_chat (as opposed to
+   model narration).  These carry no [[VS_*]] marker, so without an explicit
+   check the turn burns the no-marker recovery budget while the transcript
+   gets poisoned with error text that is resent on every later request. */
+static int starts_with(const char *s,const char *p){return !strncmp(s,p,strlen(p));}
+static int provider_failure_answer(const char *ans){
+    if(!ans)return 0;
+    return starts_with(ans,"Anthropic API error")||starts_with(ans,"OpenAI-compatible API error")
+        ||starts_with(ans,"The provider returned an API error.")||starts_with(ans,"HTTP request failed")
+        ||starts_with(ans,"The provider returned a malformed or truncated response");
+}
 
 static void append_plan_state(VSContext *c,char **pstr);
 static void agent_compact_impl(VSContext *c,const char *task,int completed_rounds,int force){
@@ -1078,7 +1094,7 @@ static char *stamp_task_ids(VSContext *c,char *ans){
     return b.p;
 }
 char *vs_agent_turn(VSContext *c,const char *user){
-    char *prompt=dupstr(user),*ans=0,*original=dupstr(user),*task_anchor=0,*last_tool_result=0,*last_directives=0;int round,plan_continues=0,no_progress=0,tool_recoveries=0,malformed_recoveries=0,task_gate_recoveries=0,command_runner_confirmed=0,actual_tool_seen=0,execution_mode=0,cancelled=0,max_rounds=VS_MAX_TOOL_ROUNDS,explore_rounds=0,plan_deferrals=0,empty_completions=0;char step[512];
+    char *prompt=dupstr(user),*ans=0,*original=dupstr(user),*task_anchor=0,*last_tool_result=0,*last_directives=0;int round,plan_continues=0,no_progress=0,tool_recoveries=0,malformed_recoveries=0,task_gate_recoveries=0,command_runner_confirmed=0,actual_tool_seen=0,execution_mode=0,cancelled=0,max_rounds=VS_MAX_TOOL_ROUNDS,explore_rounds=0,plan_deferrals=0,empty_completions=0,provider_failures=0;char step[512];
     {const char *mr=getenv("VIBESOLARIS_MAX_AGENT_ROUNDS");if(mr&&*mr){char *ep=0;long v=strtol(mr,&ep,10);if(ep&&*ep==0&&v>=8&&v<=256)max_rounds=(int)v;}}
     if(!prompt||!original){free(prompt);free(original);return dupstr("out of memory");}
     /* Reload .vibesolaris/memory.md into the context and, once per session,
@@ -1136,6 +1152,30 @@ char *vs_agent_turn(VSContext *c,const char *user){
         snprintf(step,sizeof(step),"model round %d",round+1);vs_trace(c,"model",step);vs_trace(c,"model-input",prompt);vs_trace(c,"model-wait","requesting provider response");
         if(c->hooks.hook_count){size_t hz=strlen(prompt)+65536;char *mod=(char*)malloc(hz);if(mod){vs_hooks_run_prompt(&c->hooks,prompt,mod,hz);if(*mod){free(prompt);prompt=mod;}else free(mod);}}
         free(ans);ans=vs_chat(c,prompt);c->attachment_send_from=c->attachment_count;
+        /* Provider transport/API failures are not model narration: surface
+           them in the trace, retry the identical prompt once (transient
+           gateway errors do recover), and stop with an actionable report if
+           the provider keeps rejecting.  The failed exchange is never added
+           to the working history, so the transcript is not poisoned with
+           error text that every later request would resend. */
+        if(ans&&provider_failure_answer(ans)){
+            char eb[640];
+            provider_failures++;
+            snprintf(eb,sizeof(eb),"provider request failed (%d/2): %.300s",provider_failures,ans);
+            vs_trace(c,"provider-error",eb);
+            if(provider_failures>=2){
+                char report[1400];
+                vs_trace(c,"provider-error-limit","provider kept rejecting the request; stopping the turn instead of burning the no-marker recovery budget");
+                snprintf(report,sizeof(report),
+                    "The provider rejected the request repeatedly (%s). The identical request was retried once and failed again, so this is unlikely to be a transient gateway error and the turn stopped without executing anything. Persistent rejections after a long session usually mean the conversation carries content the gateway refuses (for example raw control bytes or truncated multi-byte text left behind by binary tool output or context truncation). Try /compact to rebuild a fresh working context, /rewind to roll back the last exchange, or /new to start a clean conversation.",
+                    ans);
+                free(ans);ans=dupstr(report);
+                if(!ans){vs_trace(c,"memory-error","could not allocate provider-error failure report");break;}
+                break;
+            }
+            continue;
+        }
+        provider_failures=0;
         if(ans&&*ans){char *nar=narration_extract(ans);if(nar){vs_trace(c,"narration",nar);free(nar);}}
         if(!ans){
             free(prompt);free(task_anchor);free(last_tool_result);free(last_directives);agent_context_clear(c);

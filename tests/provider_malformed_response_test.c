@@ -124,6 +124,13 @@ int main(void){
     expect_rejected(VS_PROTOCOL_ANTHROPIC,ab,
         "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
         "API error","anthropic error body");
+    /* DeepSeek-style anthropic-compat envelope: an "error" object with
+       code/type/msg and NO "content" key.  extract_anthropic_text() used to
+       miss this shape, so extract_text() fell back to returning the raw JSON
+       and the agent presented the gateway's error as its own narration. */
+    expect_rejected(VS_PROTOCOL_ANTHROPIC,ab,
+        "{\"error\":{\"msg\":\"request params invalid\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\",\"request_id\":\"dc80694ac0034471b5a964d6750abb66\"}}",
+        "bad_request","anthropic deepseek-style error envelope");
 
     /* Controls: well-formed bodies still extract normally. */
     expect_accepted(VS_PROTOCOL_ANTHROPIC,ab,

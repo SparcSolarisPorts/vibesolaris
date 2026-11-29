@@ -17,7 +17,7 @@ X11_LIBS = -lX11 -lXtst
 CU_X11_DEFS = -DHAVE_X11 -I/usr/openwin/include
 THREAD_LIBS = -pthread
 
-CORE = src/util.o src/http.o src/web.o src/graph.o src/config.o src/secure_config.o src/sha256.o src/oauth.o src/mcp.o src/provider.o src/agent.o src/subagent.o src/workflow.o src/coordinator.o src/tool_executor.o src/skill.o src/memory.o src/todo.o src/edit.o src/glob.o src/grep.o src/notebook.o src/monitor.o src/multi_edit.o src/lsp.o src/permission.o src/task.o src/slash.o src/tool_search.o src/hooks.o src/checkpoint.o src/auto_mode.o src/agent_team.o src/plugin.o src/code_review.o src/init_cmd.o src/keybindings.o src/settings.o src/project_index.o src/tui_theme.o src/tui_suggestions.o src/tui_editor.o src/reasoning.o src/rewind.o src/loop.o src/workflow_engine.o src/cross_session.o src/phase9.o src/project_state.o src/conversation.o src/markdown.o src/stream_sanitize.o
+CORE = src/util.o src/utf8.o src/http.o src/web.o src/graph.o src/config.o src/secure_config.o src/sha256.o src/oauth.o src/mcp.o src/provider.o src/agent.o src/subagent.o src/workflow.o src/coordinator.o src/tool_executor.o src/skill.o src/memory.o src/todo.o src/edit.o src/glob.o src/grep.o src/notebook.o src/monitor.o src/multi_edit.o src/lsp.o src/permission.o src/task.o src/slash.o src/tool_search.o src/hooks.o src/checkpoint.o src/auto_mode.o src/agent_team.o src/plugin.o src/code_review.o src/init_cmd.o src/keybindings.o src/settings.o src/project_index.o src/tui_theme.o src/tui_suggestions.o src/tui_editor.o src/reasoning.o src/rewind.o src/loop.o src/workflow_engine.o src/cross_session.o src/phase9.o src/project_state.o src/conversation.o src/markdown.o src/stream_sanitize.o
 
 all: vibesolaris vibesolaris-gui
 
@@ -32,6 +32,9 @@ vibesolaris-gui: $(CORE) src/computer_use.o src/computer_use_wayland.o src/compu
 
 src/util.o: src/util.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/util.c -o src/util.o
+
+src/utf8.o: src/utf8.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/utf8.c -o src/utf8.o
 
 src/http.o: src/http.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/http.c -o src/http.o
@@ -292,6 +295,14 @@ test-trace-concurrency:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/trace_concurrency_test.c src/mcp.c -o /tmp/vibesolaris-trace-concurrency-test $(THREAD_LIBS)
 	/tmp/vibesolaris-trace-concurrency-test
 
+test-utf8-sanitize:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/utf8_sanitize_test.c src/utf8.c -o /tmp/vibesolaris-utf8-sanitize-test $(THREAD_LIBS)
+	/tmp/vibesolaris-utf8-sanitize-test
+
+test-agent-provider-error:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_provider_error_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-provider-error-test
+	/tmp/vibesolaris-agent-provider-error-test
+
 # Same test under ASan+UBSan: racy frees/overflows become hard failures.
 test-trace-concurrency-asan:
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fsanitize=address,undefined -g -O1 tests/trace_concurrency_test.c src/mcp.c -o /tmp/vibesolaris-trace-concurrency-asan-test $(THREAD_LIBS)
@@ -486,10 +497,10 @@ test-phase9:
 	/tmp/vibesolaris-phase9-test
 
 # No X11, libcurl or libcrypto link dependencies.
-test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation test-trace-concurrency
+test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation test-trace-concurrency test-utf8-sanitize
 
 # No X11, but these targets link libcurl and libcrypto.
-test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed
+test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed test-agent-provider-error
 
 test-headless: test-basic test-headless-deps
 

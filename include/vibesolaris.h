@@ -1279,6 +1279,7 @@ char *vs_http_post_ctx(VSContext *ctx, const char *url, const char *headers[], i
 int vs_http_post_stream_ctx(VSContext *ctx, const char *url, const char *headers[], int nheaders, const char *body, long *status, VSHTTPChunkCallback callback, void *userdata);
 char *vs_http_post_capture_ctx(VSContext *ctx, const char *url, const char *headers[], int nheaders, const char *body, long *status, char *session_id, size_t session_cap);
 char *vs_json_escape(const char *s);
+char *vs_utf8_sanitize(const char *s);
 char *vs_shell_quote(const char *s);
 char *vs_compact_text_limit(const char *s, size_t limit, const char *reason);
 int  vs_is_image_path(const char *path);

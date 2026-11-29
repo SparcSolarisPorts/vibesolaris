@@ -514,35 +514,8 @@ char *vs_run_command_ctx(VSContext *ctx, const char *cmd, int *exit_code) {
 
 char *vs_run_command(const char *cmd, int *exit_code) { return vs_run_command_ctx(NULL,cmd,exit_code); }
 
-char *vs_compact_text_limit(const char *s,size_t limit,const char *reason){
-    size_t n,markn,head,tail,cap;char *o,*mark;
-    char mbuf[256];
-    if(!s)return dupstr("");
-    n=strlen(s);if(limit<256)limit=256;if(n<=limit)return dupstr(s);
-    snprintf(mbuf,sizeof(mbuf),"\n...[%.120s: %lu bytes omitted]...\n",reason?reason:"content truncated",(unsigned long)(n-limit));
-    mark=mbuf;markn=strlen(mark);if(markn>=limit)markn=limit/4;
-    head=(limit-markn)*2/3;tail=limit-markn-head;cap=head+markn+tail+1;
-    o=(char*)malloc(cap);if(!o)return NULL;
-    memcpy(o,s,head);memcpy(o+head,mark,markn);memcpy(o+head+markn,s+n-tail,tail);o[cap-1]=0;return o;
-}
-
-char *vs_json_escape(const char *s){
-    size_t i,n=2,cap; char *o,*p;
-    if(!s)return dupstr("");
-    for(i=0;s[i];i++) n += (s[i]=='"'||s[i]=='\\'||s[i]=='\n'||s[i]=='\r'||s[i]=='\t')?2:1;
-    cap=n+1;o=(char*)malloc(cap);if(!o)return NULL;p=o;
-    for(i=0;s[i];i++){
-        switch(s[i]){
-            case '"': *p++='\\';*p++='"';break;
-            case '\\':*p++='\\';*p++='\\';break;
-            case '\n':*p++='\\';*p++='n';break;
-            case '\r':*p++='\\';*p++='r';break;
-            case '\t':*p++='\\';*p++='t';break;
-            default:*p++=s[i];
-        }
-    }
-    *p=0;return o;
-}
+/* Text truncation, UTF-8 sanitizing and JSON string escaping live in
+   utf8.c (a dependency-free TU) so tests can link them without util.o. */
 
 char *vs_shell_quote(const char *s){
     size_t i,n=3;char *o,*p;
