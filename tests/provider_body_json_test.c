@@ -159,11 +159,36 @@ static int check_openai_builtin_cache(VSContext *c){
     return 1;
 }
 
+
+static int check_slim_system_prompt(VSContext *c){
+    int ok=1;char *p,*q;
+    c->provider.kind=VS_PROVIDER_CUSTOM;c->provider.protocol=VS_PROTOCOL_OPENAI;
+    strcpy(c->provider.name,"custom");strcpy(c->provider.model,"gpt-6.1-terra");
+    c->native_tools_enabled=1;
+    p=vs_build_system_prompt(c);
+    if(!p){fprintf(stderr,"slim system prompt alloc failed\n");return 0;}
+    if(!strstr(p,"declared NATIVELY")){fprintf(stderr,"slim prompt missing native-tools pointer\n");ok=0;}
+    /* tools with native declarations must not appear as prose list entries */
+    if(strstr(p,"[[VS_TOOL list path=")||strstr(p,"[[VS_TOOL grep task_id=")||strstr(p,"[[VS_TOOL run task_id=")){fprintf(stderr,"slim prompt still carries the full prose tool list\n");ok=0;}
+    /* text-directive-only tools must stay documented */
+    if(!strstr(p,"[[VS_TOOL image task_id=")||!strstr(p,"[[VS_TOOL lsp task_id=")){fprintf(stderr,"slim prompt dropped text-only tool docs\n");ok=0;}
+    /* markers and tail sections must survive */
+    if(!strstr(p,"COMPUTER USE")||!strstr(p,"WORKFLOW CONSENT")){fprintf(stderr,"slim prompt lost tail sections\n");ok=0;}
+    free(p);
+    c->native_tools_enabled=0;
+    q=vs_build_system_prompt(c);
+    if(!q){fprintf(stderr,"full system prompt alloc failed\n");return 0;}
+    if(!strstr(q,"[[VS_TOOL list path=")||!strstr(q,"[[VS_TOOL grep task_id=")){fprintf(stderr,"full prompt missing prose tool list when native tools off\n");ok=0;}
+    free(q);
+    return ok;
+}
+
 int main(void){
     VSContext c;memset(&c,0,sizeof(c));
     if(!check_openai_native_tools(&c))return 1;
     if(!check_anthropic_native_tools(&c))return 2;
     if(!check_openai_builtin_cache(&c))return 3;
+    if(!check_slim_system_prompt(&c))return 4;
     puts("provider request body JSON test passed");return 0;
 }
 

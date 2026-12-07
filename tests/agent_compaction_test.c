@@ -7,9 +7,12 @@
 static int normal_chats=0,compact_chats=0,runs=0,persisted=0,saw_checkpoint=0;
 static char *d(const char *s){size_t n=strlen(s);char *p=(char*)malloc(n+1);if(p)memcpy(p,s,n+1);return p;}
 
+static int bad_compactions=0,saw_fallback_marker=0,saw_old_nesting_marker=0;
+static size_t max_earlier_state=0;
+static void audit_prompt(const char *p){const char *e;if(strstr(p,"Earlier state (most recent part):"))saw_fallback_marker=1;if(strstr(p,"Previous checkpoint:"))saw_old_nesting_marker=1;e=strstr(p,"Earlier state (most recent part):");if(e){const char *nl=strchr(e,'\n');size_t seg=nl?(size_t)(nl-e):strlen(e);if(seg>max_earlier_state)max_earlier_state=seg;}}
 char *vs_chat(VSContext *c,const char *p){char b[128];(void)c;
-    if(strstr(p,"INTERNAL_CONTEXT_COMPACTION")){compact_chats++;return d("CHECKPOINT_OK: inspected four steps; continue with remaining work.");}
-    normal_chats++;if(strstr(p,"CHECKPOINT_OK"))saw_checkpoint=1;
+    if(strstr(p,"INTERNAL_CONTEXT_COMPACTION")){compact_chats++;if(bad_compactions>0){bad_compactions--;return d("HTTP request failed: simulated provider outage during compaction");}return d("CHECKPOINT_OK: inspected four steps; continue with remaining work.");}
+    normal_chats++;audit_prompt(p);if(strstr(p,"CHECKPOINT_OK"))saw_checkpoint=1;
     if(normal_chats<=5){snprintf(b,sizeof(b),"[[VS_TOOL run task_id=\"1\" cmd=\"printf step%d\"]]",normal_chats);return d(b);}
     if(normal_chats==6)return d("[[VS_TOOL plan_task_complete task_id=\"1\" summary=\"Completed compaction actions\"]]");
     return d("[[VS_FINAL]]complete");
@@ -33,7 +36,20 @@ char *vs_graph_summary(const VSGraph*g,int n){(void)g;(void)n;return optional_to
 /* Subagent isolation helpers used by agent.c; no state to release in this test. */
 void vs_history_clear(VSContext *c){(void)c;}
 void vs_cache_clear(VSContext *c){(void)c;}
-int main(void){VSContext c;char *out;VSTaskRecord task;memset(&c,0,sizeof(c));vs_workflow_init(&c.workflow);memset(&task,0,sizeof(task));task.id=1;strcpy(task.title,"Compaction actions");if(vs_workflow_set_plan(&c.workflow,"Compaction test",&task,1)!=0||vs_workflow_accept(&c.workflow)!=0)return 1;putenv("VIBESOLARIS_AGENT_COMPACT_ROUNDS=4");out=vs_agent_turn(&c,"please implement and test all of it");printf("out=%s normal=%d compact=%d runs=%d persisted=%d checkpoint=%d\n",out?out:"(null)",normal_chats,compact_chats,runs,persisted,saw_checkpoint);if(!out||strcmp(out,"complete")||normal_chats!=7||compact_chats<1||runs!=5||persisted!=2||!saw_checkpoint){free(out);return 1;}free(out);return 0;}
+int main(void){VSContext c;char *out;VSTaskRecord task;memset(&c,0,sizeof(c));vs_workflow_init(&c.workflow);memset(&task,0,sizeof(task));task.id=1;strcpy(task.title,"Compaction actions");if(vs_workflow_set_plan(&c.workflow,"Compaction test",&task,1)!=0||vs_workflow_accept(&c.workflow)!=0)return 1;putenv("VIBESOLARIS_AGENT_COMPACT_ROUNDS=4");out=vs_agent_turn(&c,"please implement and test all of it");printf("out=%s normal=%d compact=%d runs=%d persisted=%d checkpoint=%d\n",out?out:"(null)",normal_chats,compact_chats,runs,persisted,saw_checkpoint);if(!out||strcmp(out,"complete")||normal_chats!=7||compact_chats<1||runs!=5||persisted!=2||!saw_checkpoint){free(out);return 1;}free(out);
+    /* Round 2: a failed compaction round must fall back to the mechanical
+       checkpoint without nesting prior checkpoints verbatim: no old
+       "Previous checkpoint:" marker, and the quoted "Earlier state" tail is
+       bounded to a quarter of the checkpoint budget, not the whole file. */
+    normal_chats=0;compact_chats=0;runs=0;persisted=0;saw_checkpoint=0;bad_compactions=1;
+    memset(&c.workflow,0,sizeof(c.workflow));vs_workflow_init(&c.workflow);if(vs_workflow_set_plan(&c.workflow,"Compaction test",&task,1)!=0||vs_workflow_accept(&c.workflow)!=0)return 5;
+    out=vs_agent_turn(&c,"please implement and test all of it");
+    if(!out||strcmp(out,"complete")||saw_old_nesting_marker){fprintf(stderr,"fallback scenario: out=%s old_nesting=%d\n",out?out:"(null)",saw_old_nesting_marker);free(out);return 2;}
+    if(!saw_fallback_marker){fprintf(stderr,"fallback scenario: mechanical fallback checkpoint never used\n");free(out);return 3;}
+    if(max_earlier_state>(size_t)VS_AGENT_CHECKPOINT_MAX/4+256){fprintf(stderr,"fallback scenario: earlier-state tail %lu bytes, want <= %u\n",(unsigned long)max_earlier_state,VS_AGENT_CHECKPOINT_MAX/4+256);free(out);return 4;}
+    free(out);
+    puts("agent compaction fallback test passed");
+    return 0;}
 
 /* Stub for util.c (agent tests do not link it). */
 char *vs_shell_quote(const char *s){const char *p;size_t n=2;char *o,*w;if(!s)s="";for(p=s;*p;p++)n+=(*p=='\'')?4:1;o=(char*)malloc(n+1);if(!o)return NULL;w=o;*w++='\'';for(p=s;*p;p++){if(*p=='\''){memcpy(w,"'\\''",4);w+=4;}else *w++=*p;}*w++='\'';*w=0;return o;}

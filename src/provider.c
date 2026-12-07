@@ -537,8 +537,14 @@ static char *request_url(const char *base,VSProtocolKind protocol,VSProviderKind
 }
 
 char *vs_build_system_prompt(const VSContext *c){
-    const char *base=
-        "You are VibeSolaris, a local coding agent WITH DIRECT LOCAL FILESYSTEM TOOLS. Execute coding/debugging tasks directly and efficiently. If asked to inspect or review the working directory, ALWAYS use VS_TOOL list/read/search first, including while in Plan mode. You do not need a shell or plan approval to inspect files. Never tell the user to paste files or publish their repo without attempting the local tools.\n"
+    const char *base_head=
+        "You are VibeSolaris, a local coding agent WITH DIRECT LOCAL FILESYSTEM TOOLS. Execute coding/debugging tasks directly and efficiently. If asked to inspect or review the working directory, ALWAYS use VS_TOOL list/read/search first, including while in Plan mode. You do not need a shell or plan approval to inspect files. Never tell the user to paste files or publish their repo without attempting the local tools.\n";
+    /* Full text-protocol tool list, kept for providers without native tool
+       declarations.  When the same tools are declared natively (custom
+       gateways), the long list duplicates the function definitions byte for
+       byte, so the slim variant below names only the text-directive-only
+       tools and points at the native declarations for the rest. */
+    const char *tools_full=
         "TOOLS (put directives on their own lines):\n"
         "  [[VS_TOOL read path=\"FILE\" start_line=\"1\" max_lines=\"1000\"]]\n"
         "  [[VS_TOOL list path=\"DIR\" depth=\"2\" limit=\"300\"]]\n"
@@ -585,7 +591,25 @@ char *vs_build_system_prompt(const VSContext *c){
          "  [[VS_TOOL ask_user_question task_id=\"ID\" question=\"...\" options=\"opt1|opt2\"]]\n"
          "  [[VS_TOOL list_mcp_resources task_id=\"ID\" server=\"name\"]]\n"
          "  [[VS_TOOL read_mcp_resource task_id=\"ID\" server=\"name\" uri=\"...\"]]\n"
-         "  [[VS_TOOL end_conversation task_id=\"ID\" message=\"Session ended.\"]]\n"
+         "  [[VS_TOOL end_conversation task_id=\"ID\" message=\"Session ended.\"]]\n";
+    const char *tools_native=
+        "TOOLS: the core tools (read, list, search, glob, grep, run, write, edit, multi_edit, subagent, todo, plan_task_complete, monitor, monitor_output, monitor_kill, web_search, web_fetch, graph, notebook_read, checkpoint, task_list) are declared NATIVELY in this request's tool definitions - call them by name with a JSON argument object. The text forms still work too, e.g. [[VS_TOOL read path=\"FILE\" start_line=\"1\" max_lines=\"1000\"]]. Additional tools exist as text directives only (put them on their own lines):\n"
+        "  [[VS_TOOL image task_id=\"ID\" path=\"IMAGE_FILE\"]]\n"
+        "  [[VS_TOOL lsp task_id=\"ID\" command=\"diagnostics|definition|hover|rename\" path=\"FILE\" line=\"1\" col=\"1\"]]\n"
+        "  [[VS_TOOL permission task_id=\"ID\" action=\"allow|deny\" tool=\"Bash|Write\" path=\"glob\"]]\n"
+        "  [[VS_TOOL task_create task_id=\"ID\" title=\"Task title\" description=\"Details\" priority=\"high\"]]\n"
+        "  [[VS_TOOL task_update task_id=\"ID\" id=\"1\" status=\"completed\"]]\n"
+        "  Use plan_task_complete for accepted plan tasks; task_update only updates entries created by task_create.\n"
+        "  [[VS_TOOL task_delete|task_search|task_get|task_stop|task_output task_id=\"ID\" ...]]\n"
+        "  [[VS_TOOL exit_plan_mode task_id=\"ID\"]]\n"
+        "  [[VS_TOOL slash_command task_id=\"ID\" name=\"fix\" args=\"...\"]]\n"
+        "  [[VS_TOOL tool_search task_id=\"ID\" query=\"edit file\"]]\n"
+        "  [[VS_TOOL skill task_id=\"ID\" name=\"commit\" input=\"...\"]]\n"
+        "  [[VS_TOOL enter_worktree|exit_worktree task_id=\"ID\" path=\".\"]]\n"
+        "  [[VS_TOOL ask_user_question task_id=\"ID\" question=\"...\" options=\"opt1|opt2\"]]\n"
+        "  [[VS_TOOL list_mcp_resources task_id=\"ID\" server=\"name\"]]  [[VS_TOOL read_mcp_resource task_id=\"ID\" server=\"name\" uri=\"...\"]]\n"
+        "  [[VS_TOOL end_conversation task_id=\"ID\" message=\"Session ended.\"]]\n";
+    const char *base_tail=
         "COMPUTER USE (when X11 display is available): You can control the desktop environment.\n"
         "  [[VS_TOOL computer_use_screenshot task_id=\"ID\"]] — captures the screen as base64-encoded RGB image.\n"
         "  [[VS_TOOL computer_use_click task_id=\"ID\" x=\"100\" y=\"200\"]] — left-clicks at coordinates.\n"
@@ -661,14 +685,16 @@ char *vs_build_system_prompt(const VSContext *c){
     char *mcp=vs_mcp_prompt_fragment(c);
     char *reasoning_frag=vs_reasoning_prompt_fragment(&c->reasoning);
     char *project_frag=vs_project_memory_prompt_fragment(c);
-    size_t n=strlen(base)+strlen(platform)+strlen(subdoc)+strlen(skills_frag)+strlen(memory_frag)+
+    const int slim_tools=c->provider.kind==VS_PROVIDER_CUSTOM&&c->native_tools_enabled;
+    const char *tools=slim_tools?tools_native:tools_full;
+    size_t n=strlen(base_head)+strlen(tools)+strlen(base_tail)+strlen(platform)+strlen(subdoc)+strlen(skills_frag)+strlen(memory_frag)+
         strlen(c->agent_md)+strlen(c->claude_md)+strlen(c->goal)+strlen(c->os_name)+strlen(c->os_release)+strlen(c->arch)+
         strlen(c->cwd)+strlen(vs_command_shell_name())+(mcp?strlen(mcp):0)+(reasoning_frag?strlen(reasoning_frag):0)+
         (project_frag?strlen(project_frag):0)+1024;
     char *o=(char*)malloc(n);
     if(!o){if(mcp)free(mcp);if(reasoning_frag)free(reasoning_frag);if(project_frag)free(project_frag);return NULL;}
-    snprintf(o,n,"%s%s%s%s%s%s%sHost OS: %s %s\nCPU architecture: %s\nCommand shell: %s\nWorking directory: %s\n\nAGENT.MD (project agent instructions):\n%s\n\nPROJECT INSTRUCTIONS (CLAUDE.md, GEMINI.md, .cursorrules, or another coding agent's file):\n%s\n\nPROJECT GOAL:\n%s\n\nMCP TOOLS:\n%s\n",
-        base,platform,subdoc,skills_frag[0]?skills_frag:"",memory_frag[0]?memory_frag:"",
+    snprintf(o,n,"%s%s%s%s%s%s%s%s%sHost OS: %s %s\nCPU architecture: %s\nCommand shell: %s\nWorking directory: %s\n\nAGENT.MD (project agent instructions):\n%s\n\nPROJECT INSTRUCTIONS (CLAUDE.md, GEMINI.md, .cursorrules, or another coding agent's file):\n%s\n\nPROJECT GOAL:\n%s\n\nMCP TOOLS:\n%s\n",
+        base_head,tools,base_tail,platform,subdoc,skills_frag[0]?skills_frag:"",memory_frag[0]?memory_frag:"",
         reasoning_frag?reasoning_frag:"",project_frag?project_frag:"",
         c->os_name,c->os_release,c->arch,vs_command_shell_name(),c->cwd,
         c->agent_md[0]?c->agent_md:"(none)",c->claude_md[0]?c->claude_md:"(none)",
@@ -1187,7 +1213,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
            &&!anthropic_error_envelope(resp)
            &&!c->thinking_disabled_ignored){
             char *resp2=0;long st2=0;
-            free(body);body=build_claude_body(c,sys,user,0,1);
+            if(status>=400&&status<500&&status!=429){char eb[224];snprintf(eb,sizeof(eb),"%s API error: streaming request rejected by the gateway (HTTP %ld); the identical body was not retried non-streamed.",c->provider.protocol==VS_PROTOCOL_ANTHROPIC?"Anthropic":"OpenAI-compatible",status);vs_trace(c,"provider-error",eb);free(body);free(endpoint);free(sys);return dupstr(eb);}free(body);body=build_claude_body(c,sys,user,0,1);
             if(body){resp2=vs_http_post_ctx(c,endpoint,h,3,body,&st2);
                 if(resp2&&*resp2){
                     /* Track gateways that ignore the disabled-thinking hint: their
@@ -1211,7 +1237,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
             ProviderStream ps;memset(&ps,0,sizeof(ps));ps.ctx=c;ps.protocol=VS_PROTOCOL_OPENAI;
             if(binit(&ps.answer,256)==0){int src=vs_http_post_stream_ctx(c,endpoint,h,3,body,&status,provider_stream_chunk,&ps);provider_stream_finish(&ps);if(src==0&&provider_stream_success(&ps)){stream_capture_usage(&ps);free(body);free(endpoint);free(sys);out=ps.error?dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed"):ps.answer.p;free(ps.line);if(out&&*out)vs_trace(c,"http-result","streaming provider response received");return out?out:dupstr("HTTP request failed");}if(ps.error&&ps.answer.len>0&&!ps.callback_failed){free(body);free(endpoint);free(sys);out=dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed");free(ps.answer.p);free(ps.line);return out;}stream_empty_note(&ps,c);stream_capture_usage(&ps);free(ps.answer.p);free(ps.line);}
         }
-        free(body);body=build_openai_body(c,sys,user,0);if(!body){free(endpoint);free(sys);return dupstr("Request is too large or memory is exhausted");}
+        if(status>=400&&status<500&&status!=429){char eb[224];snprintf(eb,sizeof(eb),"%s API error: streaming request rejected by the gateway (HTTP %ld); the identical body was not retried non-streamed.",c->provider.protocol==VS_PROTOCOL_ANTHROPIC?"Anthropic":"OpenAI-compatible",status);vs_trace(c,"provider-error",eb);free(body);free(endpoint);free(sys);return dupstr(eb);}free(body);body=build_openai_body(c,sys,user,0);if(!body){free(endpoint);free(sys);return dupstr("Request is too large or memory is exhausted");}
         h[0]="Content-Type: application/json";h[1]=auth;
         resp=vs_http_post_ctx(c,endpoint,h,2,body,&status);
         if(resp)vs_trace(c,"http-result","provider response received");
