@@ -188,12 +188,15 @@ int main(void) {
     mkdirs(SKILL_DIR "-proj/.claude/skills/claude_skill");
     mkdirs(SKILL_DIR "-proj/.agents/skills/agents_skill");
     mkdirs(SKILL_DIR "-proj/.cursor/skills/claude_skill");
+    mkdirs(SKILL_DIR "-proj/.qwen/skills/qwen_skill");
     write_file(SKILL_DIR "-proj/.claude/skills/claude_skill/SKILL.md",
         "# Claude Skill\n\nfrom claude dir");
     write_file(SKILL_DIR "-proj/.agents/skills/agents_skill/SKILL.md",
         "# Agents Skill\n\nfrom agents dir");
     write_file(SKILL_DIR "-proj/.cursor/skills/claude_skill/SKILL.md",
         "# Cursor Override Attempt\n\nshould lose");
+    write_file(SKILL_DIR "-proj/.qwen/skills/qwen_skill/SKILL.md",
+        "# Qwen Skill\n\nfrom qwen dir");
 
     /* Native dir pre-loaded by the caller: entries must survive the merge. */
     mkdirs(SKILL_DIR "-native/native_skill");
@@ -204,7 +207,7 @@ int main(void) {
     count = 0;
     vs_skill_load_dir(skills, &count, SKILL_DIR "-native");
     rc = vs_skill_load_all(skills, &count, VS_MAX_SKILLS, SKILL_DIR "-proj", NULL);
-    check(rc == 3, "load_all merges project dirs onto pre-loaded skills");
+    check(rc == 4, "load_all merges project dirs onto pre-loaded skills");
     found = vs_skill_find(skills, count, "claude_skill");
     check(found && strstr(found->prompt, "from claude dir") != NULL,
           ".claude/skills skill loaded");
@@ -214,19 +217,28 @@ int main(void) {
           "winning skill came from .claude/skills");
     found = vs_skill_find(skills, count, "agents_skill");
     check(found != NULL, ".agents/skills skill loaded");
+    found = vs_skill_find(skills, count, "qwen_skill");
+    check(found && strstr(found->prompt, "from qwen dir") != NULL,
+          ".qwen/skills skill loaded (Qwen Code)");
     found = vs_skill_find(skills, count, "native_skill");
     check(found != NULL, "pre-loaded native skills preserved across merge");
 
-    /* Home-level dirs merge too. */
+    /* Home-level dirs merge too, including per-tool layouts. */
     mkdirs(SKILL_DIR "-home/.codex/skills/codex_skill");
+    mkdirs(SKILL_DIR "-home/.config/mimocode/skills/mimo_skill");
     write_file(SKILL_DIR "-home/.codex/skills/codex_skill/SKILL.md",
         "# Codex Skill\n\nfrom codex dir");
+    write_file(SKILL_DIR "-home/.config/mimocode/skills/mimo_skill/SKILL.md",
+        "# MiMo Skill\n\nfrom mimocode dir");
     memset(skills, 0, sizeof(skills));
     count = 0;
     rc = vs_skill_load_all(skills, &count, VS_MAX_SKILLS, NULL, SKILL_DIR "-home");
-    check(rc == 1, "load_all home dirs work without a project dir");
+    check(rc == 2, "load_all home dirs work without a project dir");
     found = vs_skill_find(skills, count, "codex_skill");
     check(found != NULL, "~/.codex/skills skill loaded");
+    found = vs_skill_find(skills, count, "mimo_skill");
+    check(found && strstr(found->path, ".config/mimocode") != NULL,
+          "~/.config/mimocode/skills skill loaded (MiMoCode)");
 
     /* Missing dirs are skipped silently. */
     memset(skills, 0, sizeof(skills));

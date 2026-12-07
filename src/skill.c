@@ -167,11 +167,20 @@ int vs_skill_load_dir(VSSkill *skills, int *count, const char *dir)
    loaded first by the caller, this appends without resetting the count. */
 int vs_skill_load_all(VSSkill *skills, int *count, int max, const char *cwd, const char *home)
 {
+    /* Well-known skill roots, verified against the agents' docs:
+       claude/code/cursor (SKILL.md convention), Qwen Code (.qwen/skills),
+       Trae (.trae/skills), Baidu Comate (.comate/skills), MiMoCode
+       (.mimocode/skills, personal ~/.config/mimocode/skills), OpenCode
+       (.opencode/skills), Kimi Code (~/.kimi-code/skills). */
     static const char *const proj_dirs[] = {
-        ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills"
+        ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills",
+        ".qwen/skills", ".trae/skills", ".comate/skills", ".mimocode/skills",
+        ".opencode/skills", ".kimi-code/skills"
     };
     static const char *const home_dirs[] = {
-        ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills"
+        ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills",
+        ".qwen/skills", ".trae/skills", ".comate/skills", ".config/mimocode/skills",
+        ".opencode/skills", ".kimi-code/skills"
     };
     char p[VS_SKILL_PATH_MAX];
     size_t i;

@@ -34,13 +34,14 @@ void vs_refresh_cache_key(VSContext *ctx){(void)ctx;}
 static void put(const char *name,const char *content){
     char p[VS_MAX_PATH];
     FILE *f;
-    /* allow nested paths like .github/copilot-instructions.md */
+    /* create nested parent directories segment by segment */
     snprintf(p,sizeof(p),"%s",name);
-    {char *slash=strrchr(p,'/');
-     if(slash){char dir[VS_MAX_PATH];size_t n=(size_t)(slash-p);
-        if(n>=sizeof(dir))return;
-        memcpy(dir,p,n);dir[n]=0;
-        if(mkdir(dir,0700)!=0&&access(dir,F_OK)!=0)return;}}
+    {char *slash=p;
+     while((slash=strchr(slash,'/'))!=NULL){
+        *slash=0;
+        if(mkdir(p,0700)!=0&&access(p,F_OK)!=0)return;
+        *slash='/';
+        slash++;}}
     f=fopen(p,"w");
     if(!f)return;
     fputs(content,f);
@@ -107,11 +108,68 @@ int main(void){
     CHECK(vs_load_claude_md(&c)==0,".github/copilot-instructions.md loads as fallback");
     CHECK(!strcmp(c.claude_md,"copilot-content"),"copilot instructions land in claude_md");
 
-    /* 9. Missing files: -1 and empty slots. */
+    /* 9. Missing files: -1 and empty slots.  HOME is pointed at an empty
+       directory so a global instruction file on the test machine cannot
+       satisfy the fallback and mask the empty case. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"home-empty");
+    if(mkdir("home-empty",0700)!=0)return 2;
+    setenv("HOME",c.cwd,1);
+    {char hcwd[512];snprintf(hcwd,sizeof(hcwd),"%s/home-empty",c.cwd);
+     setenv("HOME",hcwd,1);}
     memset(&c,0,sizeof(c));fresh_dir(&c,"none");
     CHECK(vs_load_agent_md(&c)==-1,"no agent file returns -1");
     CHECK(vs_load_claude_md(&c)==-1,"no instruction file returns -1");
     CHECK(c.agent_md[0]==0&&c.claude_md[0]==0,"slots are empty when nothing is found");
+
+    /* 10. AtomCode fallback (.atomcode.md / ATOMCODE.md). */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"atomcode");
+    put("ATOMCODE.md","atomcode-content");
+    CHECK(vs_load_claude_md(&c)==0,"ATOMCODE.md loads as fallback");
+    CHECK(!strcmp(c.claude_md,"atomcode-content"),"AtomCode content lands in claude_md");
+
+    /* 11. DSH-style local overlay (CLAUDE.local.md). */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"local");
+    put("CLAUDE.local.md","local-overlay-content");
+    CHECK(vs_load_claude_md(&c)==0,"CLAUDE.local.md loads as fallback");
+    CHECK(!strcmp(c.claude_md,"local-overlay-content"),"local overlay content lands in claude_md");
+
+    /* 12. Cursor rule directory: .md and .mdc files concatenated. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"cursorrules");
+    put(".cursor/rules/style.md","# Style\n\nuse british english");
+    put(".cursor/rules/tests.mdc","# Tests\n\nalways run tests");
+    CHECK(vs_load_claude_md(&c)==0,".cursor/rules loads as a concatenated fallback");
+    CHECK(strstr(c.claude_md,"style.md")!=NULL,"first rule file named in the concatenation");
+    CHECK(strstr(c.claude_md,"british english")!=NULL,".md rule content present");
+    CHECK(strstr(c.claude_md,"tests.mdc")!=NULL,".mdc rule file included");
+    CHECK(strstr(c.claude_md,"always run tests")!=NULL,".mdc rule content present");
+
+    /* 13. Project file beats per-agent global file under $HOME. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"home-pri");
+    setenv("HOME",c.cwd,1);
+    {char hcwd[512];
+     snprintf(hcwd,sizeof(hcwd),"%s/.claude",c.cwd);
+     if(mkdir(hcwd,0700)!=0)return 2;
+     chdir(hcwd);
+     put("CLAUDE.md","global-claude");
+     chdir(c.cwd);
+     put("CLAUDE.md","project-claude");
+     vs_load_claude_md(&c);
+     CHECK(!strcmp(c.claude_md,"project-claude"),"project CLAUDE.md beats ~/.claude/CLAUDE.md");}
+
+    /* 14. Per-agent global files under $HOME are the last-resort fallback. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"home-fallback");
+    setenv("HOME",c.cwd,1);
+    {char hcwd[512];
+     snprintf(hcwd,sizeof(hcwd),"%s/.kimi-code",c.cwd);
+     if(mkdir(hcwd,0700)!=0)return 2;
+     chdir(hcwd);
+     put("AGENTS.md","kimi-global-agents");
+     chdir(c.cwd);
+     CHECK(vs_load_claude_md(&c)==0,"~/.kimi-code/AGENTS.md loads as last-resort fallback");
+     CHECK(!strcmp(c.claude_md,"kimi-global-agents"),"Kimi Code global content lands in claude_md");}
+
+    /* Restore HOME so nothing else in the process observes the sandbox. */
+    unsetenv("HOME");
 
     if(fails){printf("Result: %d test(s) failed\n",fails);return 1;}
     printf("Result: all tests passed\n");
