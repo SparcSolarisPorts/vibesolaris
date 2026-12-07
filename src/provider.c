@@ -745,7 +745,11 @@ static void add_native_tools_openai(VSBuf *b){
         badd(b,",\"description\":");bquoted(b,vs_native_tools[ti].description);
         badd(b,",\"parameters\":{\"type\":\"object\",\"additionalProperties\":true}}}");
     }
-    badd(b,"],\"tool_choice\":\"auto\"}");
+    /* No closing brace here: the caller keeps appending request-level fields
+       (stream, cache options, temperature) after the tools block.  A premature
+       '}' produced trailing garbage after the JSON object, which strict
+       OpenAI-compatible gateways reject with HTTP 400. */
+    badd(b,"],\"tool_choice\":\"auto\"");
 }
 
 static char *build_openai_body(VSContext *c,const char *sys,const char *user,int streaming){

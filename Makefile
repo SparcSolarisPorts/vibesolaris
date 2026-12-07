@@ -281,6 +281,10 @@ test-provider-cache:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_cache_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-provider-cache-test
 	/tmp/vibesolaris-provider-cache-test
 
+test-provider-body-json:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_body_json_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-provider-body-json-test
+	/tmp/vibesolaris-provider-body-json-test
+
 # Synthetic streaming benchmark; opt-in only, never part of `make test`.
 bench-stream:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/stream_benchmark.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/tui_stream.c src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-stream-bench
@@ -511,7 +515,7 @@ test-phase9:
 test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation test-trace-concurrency test-utf8-sanitize
 
 # No X11, but these targets link libcurl and libcrypto.
-test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed test-agent-provider-error test-agent-gate-repair test-project-md
+test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed test-provider-body-json test-agent-provider-error test-agent-gate-repair test-project-md
 
 test-headless: test-basic test-headless-deps
 
