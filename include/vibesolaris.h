@@ -1036,6 +1036,11 @@ typedef struct {
                                    even with thinking disabled; skip the retry */
     int thinking_retry_futile;     /* consecutive thinking-disabled retries
                                    that still came back with no text */
+    int stream_empty_streak;       /* consecutive streaming rounds that came back
+                                   with an empty completion; after 3, later rounds
+                                   skip streaming and request non-streaming directly
+                                   (halves request volume on gateways whose model
+                                   never streams content, and eases rate limiting) */
     char project_memory[VS_PROJECT_MEMORY_MAX]; /* .vibesolaris/memory.md, injected into the system prompt */
     int  project_plan_restored;    /* the plan-restore attempt has run this session */
     char cache_key[128];

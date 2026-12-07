@@ -951,7 +951,7 @@ static void stream_empty_note(const ProviderStream *ps,VSContext *c){
     char eb[320];
     if(!ps||!c)return;
     if(ps->saw_sse&&!ps->error&&ps->answer.len==0)
-        {snprintf(eb,sizeof(eb),"stream completed with no text content (%ld output token(s)%s); falling back to the non-streaming call",ps->stream_output,ps->saw_thinking?", thinking-only response":"; provider returned an empty completion");vs_trace(c,"stream-empty",eb);}
+        {snprintf(eb,sizeof(eb),"stream completed with no text content (%ld output token(s)%s); falling back to the non-streaming call",ps->stream_output,ps->saw_thinking?", thinking-only response":"; provider returned an empty completion");vs_trace(c,"stream-empty",eb);c->stream_empty_streak++;}
 }
 
 #if defined(__GNUC__)
@@ -1180,8 +1180,11 @@ static char *vs_chat_impl(VSContext *c,const char *user){
     if(!endpoint||!endpoint[0]){free(endpoint);free(sys);return dupstr("No API URL configured for the selected provider/protocol.");}
 
     if(c->provider.protocol==VS_PROTOCOL_ANTHROPIC){
-        body=build_claude_body(c,sys,user,1,0);
-        if(!body){free(endpoint);free(sys);return dupstr(vs_cancel_requested(c)?"Stopped by user.":"Request is too large or memory is exhausted; reduce attachments/context and retry.");}
+        const int bypass_stream=c->stream_empty_streak>=3;
+        if(bypass_stream)vs_trace(c,"stream-bypass","last 3+ streaming attempts returned empty completions; requesting non-streaming directly");
+        body=bypass_stream?NULL:build_claude_body(c,sys,user,1,0);
+        if(!bypass_stream&&!body){free(endpoint);free(sys);return dupstr(vs_cancel_requested(c)?"Stopped by user.":"Request is too large or memory is exhausted; reduce attachments/context and retry.");}
+        if(!bypass_stream){
         h[nh++]="Content-Type: application/json";h[nh++]="Accept: text/event-stream";
         if((c->provider.kind==VS_PROVIDER_CLAUDE && !use_claude_oauth) || c->provider.kind==VS_PROVIDER_DEEPSEEK || (c->provider.kind!=VS_PROVIDER_CLAUDE&&c->provider.kind>=0&&c->provider.kind<VS_PROVIDER_SLOT_COUNT&&c->provider_anthropic_auth[(int)c->provider.kind])){
             snprintf(apiheader,sizeof(apiheader),"x-api-key: %s",credential);h[nh++]=apiheader;
@@ -1192,7 +1195,8 @@ static char *vs_chat_impl(VSContext *c,const char *user){
         vs_trace(c,"http-wait","request sent; waiting for provider response");
         {
             ProviderStream ps;memset(&ps,0,sizeof(ps));ps.ctx=c;ps.protocol=VS_PROTOCOL_ANTHROPIC;
-            if(binit(&ps.answer,256)==0){int src=vs_http_post_stream_ctx(c,endpoint,h,nh,body,&status,provider_stream_chunk,&ps);provider_stream_finish(&ps);if(src==0&&provider_stream_success(&ps)){stream_capture_usage(&ps);free(body);free(endpoint);free(sys);out=ps.error?dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed."):ps.answer.p;free(ps.line);if(out&&*out)vs_trace(c,"http-result","streaming provider response received");return out?out:dupstr("HTTP request failed");}if(ps.error&&ps.answer.len>0&&!ps.callback_failed){free(body);free(endpoint);free(sys);out=dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed.");free(ps.answer.p);free(ps.line);return out;}stream_empty_note(&ps,c);stream_capture_usage(&ps);free(ps.answer.p);free(ps.line);}
+            if(binit(&ps.answer,256)==0){int src=vs_http_post_stream_ctx(c,endpoint,h,nh,body,&status,provider_stream_chunk,&ps);provider_stream_finish(&ps);if(src==0&&provider_stream_success(&ps)){c->stream_empty_streak=0;stream_capture_usage(&ps);free(body);free(endpoint);free(sys);out=ps.error?dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed."):ps.answer.p;free(ps.line);if(out&&*out)vs_trace(c,"http-result","streaming provider response received");return out?out:dupstr("HTTP request failed");}if(ps.error&&ps.answer.len>0&&!ps.callback_failed){free(body);free(endpoint);free(sys);out=dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed.");free(ps.answer.p);free(ps.line);return out;}stream_empty_note(&ps,c);stream_capture_usage(&ps);free(ps.answer.p);free(ps.line);}
+        }
         }
         free(body);body=build_claude_body(c,sys,user,0,0);if(!body){free(endpoint);free(sys);return dupstr("Request is too large or memory is exhausted");}
         h[0]="Content-Type: application/json";
@@ -1229,14 +1233,18 @@ static char *vs_chat_impl(VSContext *c,const char *user){
                     {char tb[160];snprintf(tb,sizeof(tb),"empty completion; retried with thinking disabled (status %ld)",st2);vs_trace(c,"thinking-disabled-retry",tb);free(resp);resp=resp2;trace_anthropic_shape(c,resp,"provider-shape-retry");}}}
         }else if(resp&&strstr(resp,"\"type\":\"text\""))c->thinking_retry_futile=0;
     }else{
-        body=build_openai_body(c,sys,user,1);
-        if(!body){free(endpoint);free(sys);return dupstr(vs_cancel_requested(c)?"Stopped by user.":"Request is too large or memory is exhausted; reduce attachments/context and retry.");}
+        const int bypass_stream=c->stream_empty_streak>=3;
+        if(bypass_stream)vs_trace(c,"stream-bypass","last 3+ streaming attempts returned empty completions; requesting non-streaming directly");
+        body=bypass_stream?NULL:build_openai_body(c,sys,user,1);
+        if(!bypass_stream&&!body){free(endpoint);free(sys);return dupstr(vs_cancel_requested(c)?"Stopped by user.":"Request is too large or memory is exhausted; reduce attachments/context and retry.");}
         snprintf(auth,sizeof(auth),"Authorization: Bearer %s",credential);
+        if(!bypass_stream){
         h[0]="Content-Type: application/json";h[1]=auth;h[2]="Accept: text/event-stream";
         vs_trace(c,"http-wait","request sent; waiting for provider response");
         {
             ProviderStream ps;memset(&ps,0,sizeof(ps));ps.ctx=c;ps.protocol=VS_PROTOCOL_OPENAI;
-            if(binit(&ps.answer,256)==0){int src=vs_http_post_stream_ctx(c,endpoint,h,3,body,&status,provider_stream_chunk,&ps);provider_stream_finish(&ps);if(src==0&&provider_stream_success(&ps)){stream_capture_usage(&ps);free(body);free(endpoint);free(sys);out=ps.error?dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed"):ps.answer.p;free(ps.line);if(out&&*out)vs_trace(c,"http-result","streaming provider response received");return out?out:dupstr("HTTP request failed");}if(ps.error&&ps.answer.len>0&&!ps.callback_failed){free(body);free(endpoint);free(sys);out=dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed");free(ps.answer.p);free(ps.line);return out;}stream_empty_note(&ps,c);stream_capture_usage(&ps);free(ps.answer.p);free(ps.line);}
+            if(binit(&ps.answer,256)==0){int src=vs_http_post_stream_ctx(c,endpoint,h,3,body,&status,provider_stream_chunk,&ps);provider_stream_finish(&ps);if(src==0&&provider_stream_success(&ps)){c->stream_empty_streak=0;stream_capture_usage(&ps);free(body);free(endpoint);free(sys);out=ps.error?dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed"):ps.answer.p;free(ps.line);if(out&&*out)vs_trace(c,"http-result","streaming provider response received");return out?out:dupstr("HTTP request failed");}if(ps.error&&ps.answer.len>0&&!ps.callback_failed){free(body);free(endpoint);free(sys);out=dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed");free(ps.answer.p);free(ps.line);return out;}stream_empty_note(&ps,c);stream_capture_usage(&ps);free(ps.answer.p);free(ps.line);}
+        }
         }
         if(status>=400&&status<500&&status!=429){char eb[224];snprintf(eb,sizeof(eb),"%s API error: streaming request rejected by the gateway (HTTP %ld); the identical body was not retried non-streamed.",c->provider.protocol==VS_PROTOCOL_ANTHROPIC?"Anthropic":"OpenAI-compatible",status);vs_trace(c,"provider-error",eb);free(body);free(endpoint);free(sys);return dupstr(eb);}free(body);body=build_openai_body(c,sys,user,0);if(!body){free(endpoint);free(sys);return dupstr("Request is too large or memory is exhausted");}
         h[0]="Content-Type: application/json";h[1]=auth;

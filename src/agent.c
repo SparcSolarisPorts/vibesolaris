@@ -1243,6 +1243,12 @@ char *vs_agent_turn(VSContext *c,const char *user){
                 break;
             }
             {const char *d=getenv("VIBESOLARIS_PROVIDER_RETRY_DELAY_MS");struct timespec ts;long ms=2000L*provider_failures;char *ep=0;
+             /* Overload-style rejections ("model busy, retry later", HTTP 429
+                shapes) need a much longer backoff than generic transport
+                blips: the gateway is saturated, and re-poking it every 2s
+                just extends the congestion window. */
+             if(strstr(ans,"rate limit")||strstr(ans,"too many requests")||strstr(ans,"too many")||strstr(ans,"current model")||strstr(ans,"busy")||strstr(ans,"retry later")||strstr(ans,"load")||strstr(ans,"访问量较大")||strstr(ans,"稍后"))ms=10000L*provider_failures;
+             if(ms>60000)ms=60000;
              if(d&&*d){long v=strtol(d,&ep,10);if(ep&&*ep==0&&v>=0&&v<=60000)ms=v;}
              ts.tv_sec=ms/1000;ts.tv_nsec=(long)(ms%1000)*1000000L;while(nanosleep(&ts,&ts)!=0&&errno==EINTR){}}
             continue;

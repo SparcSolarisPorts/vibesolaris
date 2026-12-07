@@ -11,6 +11,7 @@ static int http_calls;
 static char last_body[131072];
 static char all_bodies[16][131072];
 static int all_body_count;
+static int stream_stub_calls;
 static char *copy(const char *s){size_t n=strlen(s);char *p=malloc(n+1);if(p)memcpy(p,s,n+1);return p;}
 static char *json_escape(const char *s){size_t i,n=strlen(s);char *p=malloc(n*2+1),*w=p;if(!p)return NULL;for(i=0;i<n;i++){if(s[i]=='"'||s[i]=='\\')*w++='\\';if(s[i]=='\n'){*w++='\\';*w++='n';}else *w++=s[i];}*w=0;return p;}
 
@@ -40,6 +41,7 @@ int vs_http_post_stream_ctx(VSContext *ctx,const char *url,const char *headers[]
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"
         "data: {\"type\":\"message_stop\"}\n\n";
     const char *mt,*ms,*feed;size_t len,delivered=0;(void)ctx;(void)url;(void)headers;(void)nheaders;
+    stream_stub_calls++;
     if(!body||!status||!callback)return -1;
     *status=200;
     snprintf(last_body,sizeof(last_body),"%s",body);
@@ -183,12 +185,28 @@ static int check_slim_system_prompt(VSContext *c){
     return ok;
 }
 
+
+static int check_stream_bypass(VSContext *c){
+    int mark=all_body_count,calls=stream_stub_calls,i;
+    c->provider.kind=VS_PROVIDER_CUSTOM;c->provider.protocol=VS_PROTOCOL_OPENAI;
+    strcpy(c->provider.name,"custom");strcpy(c->provider.base_url,"https://gateway.test/v1");
+    strcpy(c->provider.model,"gpt-6.1-terra");strcpy(c->provider.api_key,"test-key");
+    c->native_tools_enabled=0;c->cache_enabled=0;c->stream_empty_streak=3;
+    {char *out=vs_chat(c,"bypass check");if(out)free(out);}
+    if(stream_stub_calls!=calls){fprintf(stderr,"streaming transport used despite empty-stream streak\n");return 0;}
+    if(c->stream_empty_streak!=3){fprintf(stderr,"bypass attempt mutated the streak\n");return 0;}
+    for(i=mark;i<all_body_count;i++)if(strstr(all_bodies[i],"\"stream\":true")){fprintf(stderr,"bypassed round still sent a streaming body\n");return 0;}
+    if(all_body_count==mark){fprintf(stderr,"bypass round issued no request at all\n");return 0;}
+    return 1;
+}
+
 int main(void){
     VSContext c;memset(&c,0,sizeof(c));
     if(!check_openai_native_tools(&c))return 1;
     if(!check_anthropic_native_tools(&c))return 2;
     if(!check_openai_builtin_cache(&c))return 3;
     if(!check_slim_system_prompt(&c))return 4;
+    if(!check_stream_bypass(&c))return 5;
     puts("provider request body JSON test passed");return 0;
 }
 
