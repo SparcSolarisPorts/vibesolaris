@@ -9,7 +9,7 @@ It ships two programs over the same agent core:
 
 The shared agent core can inspect files, edit files, run local commands, use `AGENT.MD`, call MCP servers, maintain conversation context, and expose an activity trace showing every observable model/tool/MCP step it takes.
 
-Supported targets include Solaris 8 through Solaris 11.4, illumos, Linux (including SPARC/SPARC64), FreeBSD, OpenBSD, NetBSD, DragonFly BSD, and Darwin/XNU/macOS on Intel, Apple Silicon/ARM64, and historical PowerPC where the required libraries and a working compiler are available.
+Supported targets include Solaris 8 through Solaris 11.4, illumos, Linux (including SPARC/SPARC64), FreeBSD, OpenBSD, NetBSD, DragonFly BSD, and Darwin/XNU/macOS on Intel (x86_64), Apple Silicon/ARM64 (aarch64 — the `darwin-aarch64` target), and historical PowerPC where the required libraries and a working compiler are available.
 
 Project documentation and user-facing text use **British English** (`colour`, `behaviour`, `authorisation`, `licence`). Standard protocol names, HTTP headers such as `Authorization`, environment conventions such as `NO_COLOR`, and old command-line aliases are left unchanged where compatibility requires them.
 
