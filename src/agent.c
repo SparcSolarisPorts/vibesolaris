@@ -216,7 +216,7 @@ static char *no_marker_recovery_prompt(const char *task,const char *prev,int con
     size_t n=strlen(task?task:"")+strlen(prev?prev:"")+strlen(checkpoint?checkpoint:"")+900;char *o=(char*)malloc(n);if(!o)return 0;
     snprintf(o,n,
         "PROTOCOL ERROR: your previous %d response(s) were prose only — no [[VS_TOOL]]/[[VS_MCP]]/[[VS_FINAL]] marker executed anything (recovery %d of %d; the turn stops after the last). Your last response began:\n%.*s\n\n"
-        "Do NOT describe the next step — emit the directive for the exact file or step you just named, e.g. [[VS_TOOL read path=\"<file>\" start_line=\"1\" max_lines=\"200\"]] or [[VS_TOOL run task_id=\"<id>\" cmd=\"<command>\"]], or [[VS_FINAL]] only when genuinely complete.\n\n"
+        "Do NOT describe the next step — emit the directive for the exact file or step you just named, e.g. [[VS_TOOL read path=\"<file>\" start_line=\"1\" max_lines=\"200\"]] or [[VS_TOOL run task_id=\"<id>\" cmd=\"<command>\"]], or call that same tool natively by name, or [[VS_FINAL]] only when genuinely complete.\n\n"
         "ACTIVE_TASK:\n%s\n\nCOMPACTED_WORKING_STATE:\n%s\n",
         consecutive,consecutive,VS_MAX_NO_MARKER_RECOVERIES,200,prev?prev:"(empty)",task?task:"",checkpoint?checkpoint:"(none)");
     return o;

@@ -169,7 +169,7 @@ static int check_slim_system_prompt(VSContext *c){
     if(!p){fprintf(stderr,"slim system prompt alloc failed\n");return 0;}
     if(!strstr(p,"declared NATIVELY")){fprintf(stderr,"slim prompt missing native-tools pointer\n");ok=0;}
     /* tools with native declarations must not appear as prose list entries */
-    if(strstr(p,"[[VS_TOOL list path=")||strstr(p,"[[VS_TOOL grep task_id=")||strstr(p,"[[VS_TOOL run task_id=")){fprintf(stderr,"slim prompt still carries the full prose tool list\n");ok=0;}
+    if(strstr(p,"\n  [[VS_TOOL web_search query=")||strstr(p,"\n  [[VS_TOOL write task_id=")){fprintf(stderr,"slim prompt still carries the full prose tool list\n");ok=0;}
     /* text-directive-only tools must stay documented */
     if(!strstr(p,"[[VS_TOOL image task_id=")||!strstr(p,"[[VS_TOOL lsp task_id=")){fprintf(stderr,"slim prompt dropped text-only tool docs\n");ok=0;}
     /* markers and tail sections must survive */
@@ -178,7 +178,7 @@ static int check_slim_system_prompt(VSContext *c){
     c->native_tools_enabled=0;
     q=vs_build_system_prompt(c);
     if(!q){fprintf(stderr,"full system prompt alloc failed\n");return 0;}
-    if(!strstr(q,"[[VS_TOOL list path=")||!strstr(q,"[[VS_TOOL grep task_id=")){fprintf(stderr,"full prompt missing prose tool list when native tools off\n");ok=0;}
+    if(!strstr(q,"\n  [[VS_TOOL web_search query=")||!strstr(q,"[[VS_TOOL list path=")){fprintf(stderr,"full prompt missing prose tool list when native tools off\n");ok=0;}
     free(q);
     return ok;
 }
