@@ -1348,6 +1348,7 @@ int main(int argc, char **argv)
             if(home)snprintf(skill_dir,sizeof(skill_dir),"%s/.vibesolaris/skills",home);
             else strcpy(skill_dir,".vibesolaris/skills");
             vs_skill_load_dir(skills,&count,skill_dir);
+            vs_skill_load_all(skills,&count,VS_MAX_SKILLS,c.cwd,home);
             if(!strcmp(arg,"list")||!strcmp(arg,"")){
                 if(!count)warnf("No skills loaded from %s\n",skill_dir);
                 else {cprintf(T_BOLD T_BLUE,"Skills\n");char buf[4096];vs_skill_list(skills,count,buf,sizeof(buf));printf("%s",buf);}

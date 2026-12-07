@@ -69,7 +69,9 @@ void vs_init(VSContext *ctx) {
     ctx->config_autosave=1;
     vs_load_agent_md(ctx);
     if (!ctx->bare_mode) vs_load_claude_md(ctx);
-    /* Load skills from ~/.vibesolaris/skills/ at startup */
+    /* Load skills at startup: VibeSolaris-native ones first, then skills
+       maintained for other coding agents (.claude/skills, .agents/skills,
+       .cursor/skills, .codex/skills) as fallbacks. */
     {
         const char *home=getenv("HOME");
         char skill_dir[VS_MAX_PATH];
@@ -77,6 +79,7 @@ void vs_init(VSContext *ctx) {
         else strcpy(skill_dir,".vibesolaris/skills");
         ctx->skill_count=0;
         vs_skill_load_dir(ctx->skills,&ctx->skill_count,skill_dir);
+        vs_skill_load_all(ctx->skills,&ctx->skill_count,VS_MAX_SKILLS,ctx->cwd,home);
     }
     /* Load memory from ~/.vibesolaris/memory.jsonl at startup */
     {

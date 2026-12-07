@@ -1391,6 +1391,7 @@ int  vs_tool_executor_is_readonly(const char *directive, int is_mcp);
 
 /* ---- Skill system ---- */
 int  vs_skill_load_dir(VSSkill *skills, int *count, const char *dir);
+int  vs_skill_load_all(VSSkill *skills, int *count, int max, const char *cwd, const char *home);
 int  vs_skill_load_file(VSSkill *skill, const char *path);
 VSSkill *vs_skill_find(VSSkill *skills, int count, const char *name);
 char *vs_skill_execute(VSSkill *skill, const char *input);

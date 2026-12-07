@@ -180,6 +180,62 @@ int main(void) {
 
     vs_skill_free(NULL); /* Should not crash */
 
+    /* --- vs_skill_load_all (cross-agent skill dirs) --- */
+    printf("  load_all:\n");
+
+    /* Project-level .claude/skills and .agents/skills, plus a name
+       collision from .cursor/skills that must NOT override the first. */
+    mkdirs(SKILL_DIR "-proj/.claude/skills/claude_skill");
+    mkdirs(SKILL_DIR "-proj/.agents/skills/agents_skill");
+    mkdirs(SKILL_DIR "-proj/.cursor/skills/claude_skill");
+    write_file(SKILL_DIR "-proj/.claude/skills/claude_skill/SKILL.md",
+        "# Claude Skill\n\nfrom claude dir");
+    write_file(SKILL_DIR "-proj/.agents/skills/agents_skill/SKILL.md",
+        "# Agents Skill\n\nfrom agents dir");
+    write_file(SKILL_DIR "-proj/.cursor/skills/claude_skill/SKILL.md",
+        "# Cursor Override Attempt\n\nshould lose");
+
+    /* Native dir pre-loaded by the caller: entries must survive the merge. */
+    mkdirs(SKILL_DIR "-native/native_skill");
+    write_file(SKILL_DIR "-native/native_skill/SKILL.md",
+        "# Native\n\nnative skill");
+
+    memset(skills, 0, sizeof(skills));
+    count = 0;
+    vs_skill_load_dir(skills, &count, SKILL_DIR "-native");
+    rc = vs_skill_load_all(skills, &count, VS_MAX_SKILLS, SKILL_DIR "-proj", NULL);
+    check(rc == 3, "load_all merges project dirs onto pre-loaded skills");
+    found = vs_skill_find(skills, count, "claude_skill");
+    check(found && strstr(found->prompt, "from claude dir") != NULL,
+          ".claude/skills skill loaded");
+    check(found && strstr(found->prompt, "should lose") == NULL,
+          "duplicate name keeps the first source (first dir wins)");
+    check(found && strstr(found->path, ".claude") != NULL,
+          "winning skill came from .claude/skills");
+    found = vs_skill_find(skills, count, "agents_skill");
+    check(found != NULL, ".agents/skills skill loaded");
+    found = vs_skill_find(skills, count, "native_skill");
+    check(found != NULL, "pre-loaded native skills preserved across merge");
+
+    /* Home-level dirs merge too. */
+    mkdirs(SKILL_DIR "-home/.codex/skills/codex_skill");
+    write_file(SKILL_DIR "-home/.codex/skills/codex_skill/SKILL.md",
+        "# Codex Skill\n\nfrom codex dir");
+    memset(skills, 0, sizeof(skills));
+    count = 0;
+    rc = vs_skill_load_all(skills, &count, VS_MAX_SKILLS, NULL, SKILL_DIR "-home");
+    check(rc == 1, "load_all home dirs work without a project dir");
+    found = vs_skill_find(skills, count, "codex_skill");
+    check(found != NULL, "~/.codex/skills skill loaded");
+
+    /* Missing dirs are skipped silently. */
+    memset(skills, 0, sizeof(skills));
+    count = 0;
+    rc = vs_skill_load_all(skills, &count, VS_MAX_SKILLS, "/nonexistent-proj", NULL);
+    check(rc == 0, "load_all with missing dirs yields zero skills");
+
+    system("rm -rf " SKILL_DIR "-proj " SKILL_DIR "-native " SKILL_DIR "-home");
+
     /* Cleanup */
     system("rm -rf " SKILL_DIR);
 

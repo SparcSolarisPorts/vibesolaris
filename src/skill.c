@@ -114,16 +114,19 @@ int vs_skill_load_file(VSSkill *skill, const char *path)
     return 0;
 }
 
-int vs_skill_load_dir(VSSkill *skills, int *count, const char *dir)
+/* Append the skills found in dir to an existing array.  Skills whose names
+   are already present keep their earlier entry (first source wins), so
+   VibeSolaris-native skills override imported ones. */
+static int vs_skill_load_dir_merge(VSSkill *skills, int *count, int max, const char *dir)
 {
     DIR *d;
     struct dirent *de;
-    int n = 0;
+    int n = *count;
 
     d = opendir(dir);
     if (!d) return -1;
 
-    while ((de = readdir(d)) != NULL && n < VS_MAX_SKILLS) {
+    while ((de = readdir(d)) != NULL && n < max) {
         if (de->d_name[0] == '.') continue;
 
         char skill_dir[VS_SKILL_PATH_MAX];
@@ -134,8 +137,12 @@ int vs_skill_load_dir(VSSkill *skills, int *count, const char *dir)
         /* Check if SKILL.md exists */
         struct stat st;
         if (stat(skill_file, &st) == 0 && S_ISREG(st.st_mode)) {
-            if (vs_skill_load_file(&skills[n], skill_file) == 0) {
-                n++;
+            VSSkill tmp;
+            if (vs_skill_load_file(&tmp, skill_file) == 0) {
+                if (!vs_skill_find(skills, n, tmp.name)) {
+                    skills[n] = tmp;
+                    n++;
+                }
             }
         }
     }
@@ -143,6 +150,44 @@ int vs_skill_load_dir(VSSkill *skills, int *count, const char *dir)
 
     *count = n;
     return n;
+}
+
+int vs_skill_load_dir(VSSkill *skills, int *count, const char *dir)
+{
+    *count = 0;
+    return vs_skill_load_dir_merge(skills, count, VS_MAX_SKILLS, dir);
+}
+
+/* Skill directories used by other common coding agents.  The SKILL.md
+   per-skill layout is shared across Claude Code, Codex, Cursor and the
+   generic agents convention, so a project (or user) that already maintains
+   skills for another agent gets them picked up without conversion.
+   VibeSolaris-native skills are loaded first and always win on name
+   collisions.  Merges into the existing array: native skills must be
+   loaded first by the caller, this appends without resetting the count. */
+int vs_skill_load_all(VSSkill *skills, int *count, int max, const char *cwd, const char *home)
+{
+    static const char *const proj_dirs[] = {
+        ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills"
+    };
+    static const char *const home_dirs[] = {
+        ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills"
+    };
+    char p[VS_SKILL_PATH_MAX];
+    size_t i;
+
+    if (!skills || !count) return -1;
+    for (i = 0; i < sizeof(proj_dirs)/sizeof(proj_dirs[0]); i++) {
+        if (!cwd) break;
+        snprintf(p, sizeof(p), "%s/%s", cwd, proj_dirs[i]);
+        vs_skill_load_dir_merge(skills, count, max, p);
+    }
+    for (i = 0; i < sizeof(home_dirs)/sizeof(home_dirs[0]); i++) {
+        if (!home || !*home) break;
+        snprintf(p, sizeof(p), "%s/%s", home, home_dirs[i]);
+        vs_skill_load_dir_merge(skills, count, max, p);
+    }
+    return *count;
 }
 
 VSSkill *vs_skill_find(VSSkill *skills, int count, const char *name)
