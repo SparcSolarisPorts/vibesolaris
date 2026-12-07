@@ -16,6 +16,7 @@
 #define VS_MAX_TASK_GATE_RECOVERIES 6 /* blocked/not-ready-task_id re-emit attempts; ordering slips are cheap to repair */
 #define VS_MAX_NO_MARKER_RECOVERIES 3 /* prose-only responses (no VS_TOOL/VS_FINAL) before the turn stops instead of looping */
 #define VS_MAX_EMPTY_COMPLETION_RETRIES 2 /* empty provider completions (transport-level) nudged+retried before the turn stops; never counted against the no-marker budget */
+#define VS_MAX_PROVIDER_FAILURE_RETRIES 3 /* provider transport/API failures (HTTP 400/5xx envelopes) retried with backoff before the turn stops; gateways such as DeepSeek reject transiently */
 #define VS_MAX_PLAN_CONTINUES 16
 #define VS_MIN_PLAN_EXPLORE_ROUNDS 2 /* read-only exploration rounds expected before an Auto-mode plan is adopted */
 #define VS_MAX_PLAN_DEFERRALS 3      /* times an under-researched Auto-mode plan is sent back for verification */
@@ -1068,6 +1069,10 @@ typedef struct {
     size_t agent_history_bytes;
     char *agent_checkpoint;
     size_t agent_checkpoint_bytes;
+    /* Set when the checkpoint was (re)built during this turn; continuation
+       prompts resend the full state only while this is set, so a multi-round
+       turn does not pay the full checkpoint cost on every round. */
+    int checkpoint_fresh;
 
     /* Attachments are one-shot within an autonomous turn.  The first request
        sends the user's attachments; later rounds send only newly loaded images. */

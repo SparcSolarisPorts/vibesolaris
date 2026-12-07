@@ -303,6 +303,10 @@ test-agent-provider-error:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_provider_error_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-provider-error-test
 	/tmp/vibesolaris-agent-provider-error-test
 
+test-agent-gate-repair:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_gate_repair_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-gate-repair-test
+	/tmp/vibesolaris-agent-gate-repair-test
+
 # Same test under ASan+UBSan: racy frees/overflows become hard failures.
 test-trace-concurrency-asan:
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fsanitize=address,undefined -g -O1 tests/trace_concurrency_test.c src/mcp.c -o /tmp/vibesolaris-trace-concurrency-asan-test $(THREAD_LIBS)
@@ -500,7 +504,7 @@ test-phase9:
 test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-todo test-edit test-memory test-skill test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation test-trace-concurrency test-utf8-sanitize
 
 # No X11, but these targets link libcurl and libcrypto.
-test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed test-agent-provider-error
+test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed test-agent-provider-error test-agent-gate-repair
 
 test-headless: test-basic test-headless-deps
 

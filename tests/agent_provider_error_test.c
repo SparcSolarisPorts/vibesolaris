@@ -17,11 +17,14 @@
  *
  * Expected behaviour now:
  *
- * 1. A provider-failure answer is traced as [provider-error], retried
- *    exactly once with the identical prompt, and — on a second failure —
- *    the turn stops immediately with an actionable report naming /compact,
- *    /rewind and /new.  It never enters the no-marker recovery path and the
- *    error text never reaches the working history.
+ * 1. A provider-failure answer is traced as [provider-error] and retried
+ *    with backoff (delay overridable via VIBESOLARIS_PROVIDER_RETRY_DELAY_MS
+ *    for tests).  Gateways such as DeepSeek answer 400 transiently - live
+ *    transcripts show an identical request succeeding one turn later - so
+ *    the turn only stops after VS_MAX_PROVIDER_FAILURE_RETRIES consecutive
+ *    failures, with an actionable report that does not cry corruption.
+ *    It never enters the no-marker recovery path and the error text never
+ *    reaches the working history.
  *
  * 2. A single transient failure followed by a normal response proceeds
  *    normally (the retry consumed exactly one extra model round).
@@ -43,10 +46,11 @@ static char *d(const char*s){size_t n=strlen(s);char*p=(char*)malloc(n+1);if(p)m
 char *vs_chat(VSContext*c,const char*prompt){
     char b[1024];(void)c;(void)prompt;chats++;
     if(chats==1)return d("Anthropic API error (bad_request): \xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x82\xe6\x95\xb0\xe6\x9c\x89\xe8\xaf\xaf gateway rejected the request body");
-    if(chats==2)return d("Anthropic API error (bad_request): \xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x82\xe6\x95\xb0\xe6\x9c\x89\xe8\xaf\xaf still rejected after retry");
+    if(chats==2)return d("Anthropic API error (bad_request): \xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x82\xe6\x95\xb0\xe6\x9c\x89\xe8\xaf\xaf still rejected after retry 1");
+    if(chats==3)return d("Anthropic API error (bad_request): \xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x82\xe6\x95\xb0\xe6\x9c\x89\xe8\xaf\xaf still rejected after retry 2");
     /* Turn 2: one transient transport failure, then a normal directive. */
-    if(chats==3)return d("HTTP request failed");
-    if(chats==4)return d("[[VS_FINAL]]recovered after the transient failure");
+    if(chats==4)return d("HTTP request failed");
+    if(chats==5)return d("[[VS_FINAL]]recovered after the transient failure");
     return d("[[VS_FINAL]]unexpected chat");}
 
 /* ---- stubs (same set as agent_auto_plan_rearm_test.c) ---- */
@@ -81,6 +85,7 @@ char *vs_shell_quote(const char *s){const char *p;size_t n=2;char *o,*w;if(!s)s=
 int main(void){
     VSContext c;char*out;
     setenv("VIBESOLARIS_AGENT_COMPACT_ROUNDS","0",1); /* deterministic scripted sequence */
+    setenv("VIBESOLARIS_PROVIDER_RETRY_DELAY_MS","0",1); /* no real backoff sleep in tests */
     snprintf(root,sizeof(root),"/tmp/vibesolaris-proverr-%ld",(long)getpid());
     if(mkdir(root,0700)!=0)return 2;
     if(chdir(root)!=0)return 2;
@@ -89,14 +94,15 @@ int main(void){
     vs_workflow_init(&c.workflow);
     c.workflow.mode=VS_MODE_AUTO;
 
-    /* Turn 1: the provider rejects the request twice in a row.  Before the
-       fix the turn ran the no-marker recovery (3+ model rounds), quoted
-       the raw error JSON back, and ended with the misleading no-marker
-       message; the error text also landed in the persisted history. */
+    /* Turn 1: the provider rejects the request repeatedly.  Before the fix
+       the turn ran the no-marker recovery (3+ model rounds), quoted the raw
+       error JSON back, and ended with the misleading no-marker message;
+       the error text also landed in the persisted history. */
     out=vs_agent_turn(&c,"continue the binary format debugging");
-    CHECK(chats==2,"persistent provider failure costs exactly 2 model rounds (retry once, then stop)");
+    CHECK(chats==3,"persistent provider failure costs exactly the retry budget (3 model rounds)");
     CHECK(out&&strstr(out,"rejected"),"turn report says the provider rejected the request");
     CHECK(out&&(strstr(out,"/compact")||strstr(out,"/rewind")||strstr(out,"/new")),"turn report names concrete recovery commands");
+    CHECK(out&&strstr(out,"re-issue"),"turn report advises a plain re-issue first (rejections are often transient)");
     CHECK(out&&!strstr(out,"no [[VS_TOOL]]"),"turn does not end with the misleading no-marker-limit message");
     CHECK(out&&strstr(out,"bad_request"),"turn report carries the provider's error code for diagnosis");
     CHECK(out&&!strstr(out,"\"error\""),"raw gateway error JSON never reaches the user-facing transcript");
@@ -105,7 +111,7 @@ int main(void){
     /* Turn 2: a single transient transport failure must retry silently and
        then proceed normally with the next scripted response. */
     out=vs_agent_turn(&c,"ok");
-    CHECK(chats==4,"transient failure retried once, then the turn proceeds");
+    CHECK(chats==5,"transient failure retried once, then the turn proceeds");
     CHECK(out&&strstr(out,"recovered after the transient failure"),"turn 2 completes via the post-retry response");
     free(out);
 
