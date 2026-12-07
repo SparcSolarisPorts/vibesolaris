@@ -2154,7 +2154,7 @@ int main(int argc, char **argv)
             } else {
                 warnf("Usage: /btw MESSAGE\n");
             }
-        } else if (!strncmp(line, "/btw ", 5) == 0 && strcmp(line + 5, "") == 0) {
+        } else if (!strcmp(line, "/btw")) {
             /* /btw with no message */
             warnf("Usage: /btw MESSAGE\n");
         } else if (!strcmp(line, "/btw list")) {
