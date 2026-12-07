@@ -174,29 +174,8 @@ void vs_detect_platform(VSContext *ctx) {
     }
 }
 
-int vs_load_agent_md(VSContext *ctx) {
-    char p[VS_MAX_PATH];
-    char *s;
-    if(strlen(ctx->cwd)+10>=sizeof(p)){ctx->agent_md[0]=0;return -1;}
-    strcpy(p,ctx->cwd);strcat(p,"/AGENT.MD");
-    s=vs_read_file(p);
-    if(!s){ctx->agent_md[0]=0;vs_refresh_cache_key(ctx);return -1;}
-    strncpy(ctx->agent_md,s,sizeof(ctx->agent_md)-1);
-    ctx->agent_md[sizeof(ctx->agent_md)-1]=0;
-    free(s); vs_refresh_cache_key(ctx); return 0;
-}
-
-int vs_load_claude_md(VSContext *ctx) {
-    char p[VS_MAX_PATH];
-    char *s;
-    if(strlen(ctx->cwd)+10>=sizeof(p)){ctx->claude_md[0]=0;return -1;}
-    strcpy(p,ctx->cwd);strcat(p,"/CLAUDE.md");
-    s=vs_read_file(p);
-    if(!s){ctx->claude_md[0]=0;vs_refresh_cache_key(ctx);return -1;}
-    strncpy(ctx->claude_md,s,sizeof(ctx->claude_md)-1);
-    ctx->claude_md[sizeof(ctx->claude_md)-1]=0;
-    free(s); vs_refresh_cache_key(ctx); return 0;
-}
+/* Project instruction file loading (AGENT.md / CLAUDE.md and cross-agent
+   fallbacks) lives in project_md.c so tests can link it without util.c. */
 
 char *vs_read_file(const char *path) {
     FILE *f=fopen(path,"rb"); long n; char *b;

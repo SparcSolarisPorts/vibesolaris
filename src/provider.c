@@ -667,7 +667,7 @@ char *vs_build_system_prompt(const VSContext *c){
         (project_frag?strlen(project_frag):0)+1024;
     char *o=(char*)malloc(n);
     if(!o){if(mcp)free(mcp);if(reasoning_frag)free(reasoning_frag);if(project_frag)free(project_frag);return NULL;}
-    snprintf(o,n,"%s%s%s%s%s%s%sHost OS: %s %s\nCPU architecture: %s\nCommand shell: %s\nWorking directory: %s\n\nAGENT.MD:\n%s\n\nCLAUDE.md:\n%s\n\nPROJECT GOAL:\n%s\n\nMCP TOOLS:\n%s\n",
+    snprintf(o,n,"%s%s%s%s%s%s%sHost OS: %s %s\nCPU architecture: %s\nCommand shell: %s\nWorking directory: %s\n\nAGENT.MD (project agent instructions):\n%s\n\nPROJECT INSTRUCTIONS (CLAUDE.md, GEMINI.md, .cursorrules, or another coding agent's file):\n%s\n\nPROJECT GOAL:\n%s\n\nMCP TOOLS:\n%s\n",
         base,platform,subdoc,skills_frag[0]?skills_frag:"",memory_frag[0]?memory_frag:"",
         reasoning_frag?reasoning_frag:"",project_frag?project_frag:"",
         c->os_name,c->os_release,c->arch,vs_command_shell_name(),c->cwd,
