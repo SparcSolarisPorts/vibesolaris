@@ -115,6 +115,23 @@ int main(void){
     CHECK(out&&strstr(out,"recovered after the transient failure"),"turn 2 completes via the post-retry response");
     free(out);
 
+    /* ---- vs_provider_error_class: backoff tier classification ----
+     * English + Chinese gateway messages must land in the right tier so the
+     * retry backoff waits seconds instead of milliseconds on congestion,
+     * and balance/quota rejections get their own (longest) tier. */
+    CHECK(vs_provider_error_class(NULL)==VS_PROVIDER_ERR_GENERIC,"NULL classifies as generic");
+    CHECK(vs_provider_error_class("HTTP request failed")==VS_PROVIDER_ERR_GENERIC,"plain transport failure is generic");
+    CHECK(vs_provider_error_class("OpenAI-compatible API error: 当前模型访问量较大，请稍后重试")==VS_PROVIDER_ERR_OVERLOAD,"Chinese upstream-busy message is overload");
+    CHECK(vs_provider_error_class("OpenAI-compatible API error: rate limit exceeded")==VS_PROVIDER_ERR_OVERLOAD,"rate limit is overload");
+    CHECK(vs_provider_error_class("OpenAI-compatible API error: Rate Limit Exceeded")==VS_PROVIDER_ERR_OVERLOAD,"rate limit matches case-insensitively");
+    CHECK(vs_provider_error_class("Anthropic API error: upstream overloaded, retry later")==VS_PROVIDER_ERR_OVERLOAD,"upstream/overload wording is overload");
+    CHECK(vs_provider_error_class("OpenAI-compatible API error: 账户余额不足，请充值后重试")==VS_PROVIDER_ERR_BALANCE,"Chinese insufficient-balance message is balance");
+    CHECK(vs_provider_error_class("OpenAI-compatible API error: insufficient balance")==VS_PROVIDER_ERR_BALANCE,"insufficient balance is balance");
+    CHECK(vs_provider_error_class("OpenAI-compatible API error: Not Enough Balance on the account")==VS_PROVIDER_ERR_BALANCE,"not enough balance matches case-insensitively");
+    CHECK(vs_provider_error_class("Anthropic API error: quota exceeded for this billing period")==VS_PROVIDER_ERR_BALANCE,"quota exceeded is balance");
+    /* Balance wins over overload keywords when both appear. */
+    CHECK(vs_provider_error_class("error: insufficient balance, upstream busy")==VS_PROVIDER_ERR_BALANCE,"balance outranks overload keywords");
+
     if(fails){printf("Result: %d test(s) failed\n",fails);return 1;}
     printf("Result: all tests passed\n");
     return 0;

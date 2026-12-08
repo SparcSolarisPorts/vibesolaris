@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <stdarg.h>
 #include <dirent.h>
@@ -120,6 +121,35 @@ static int provider_failure_answer(const char *ans){
     return starts_with(ans,"Anthropic API error")||starts_with(ans,"OpenAI-compatible API error")
         ||starts_with(ans,"The provider returned an API error.")||starts_with(ans,"HTTP request failed")
         ||starts_with(ans,"The provider returned a malformed or truncated response");
+}
+
+static int contains_ci(const char *hay,const char *needle){
+    size_t n;
+    if(!hay||!needle||!*needle)return 0;
+    n=strlen(needle);
+    for(;*hay;hay++)if(!strncasecmp(hay,needle,n))return 1;
+    return 0;
+}
+
+int vs_provider_error_class(const char *ans){
+    if(!ans)return VS_PROVIDER_ERR_GENERIC;
+    /* Balance/quota rejections are account-level: no number of retries heals
+       them, so they get their own class (longest backoff + an explicit hint
+       in the final report).  Chinese aggregation gateways report these as
+       余额不足/欠费/充值 prompts. */
+    if(strstr(ans,"余额不足")||strstr(ans,"欠费")||strstr(ans,"充值")||strstr(ans,"余额")
+       ||contains_ci(ans,"insufficient balance")||contains_ci(ans,"not enough balance")
+       ||contains_ci(ans,"billing")||contains_ci(ans,"quota exceeded")
+       ||contains_ci(ans,"payment required"))return VS_PROVIDER_ERR_BALANCE;
+    /* Congestion/overload rejections ("model busy, retry later", HTTP 429
+       shapes, Chinese upstream-busy messages): the gateway is saturated and
+       re-poking it every 2s just extends the congestion window. */
+    if(contains_ci(ans,"rate limit")||contains_ci(ans,"too many requests")||contains_ci(ans,"too many")
+       ||contains_ci(ans,"current model")||contains_ci(ans,"busy")||contains_ci(ans,"retry later")
+       ||contains_ci(ans,"upstream")||contains_ci(ans,"high load")||contains_ci(ans,"load")
+       ||strstr(ans,"访问量较大")||strstr(ans,"稍后")||strstr(ans,"上游")
+       ||strstr(ans,"繁忙")||strstr(ans,"拥挤"))return VS_PROVIDER_ERR_OVERLOAD;
+    return VS_PROVIDER_ERR_GENERIC;
 }
 
 static void append_plan_state(VSContext *c,char **pstr);
@@ -1233,21 +1263,28 @@ char *vs_agent_turn(VSContext *c,const char *user){
             snprintf(eb,sizeof(eb),"provider request failed (%d/%d): %.300s",provider_failures,VS_MAX_PROVIDER_FAILURE_RETRIES,ans);
             vs_trace(c,"provider-error",eb);
             if(provider_failures>=VS_MAX_PROVIDER_FAILURE_RETRIES){
-                char report[1400];
+                char report[1800];
+                const char *balance_hint=
+                    vs_provider_error_class(ans)==VS_PROVIDER_ERR_BALANCE
+                    ?" The gateway message indicates an account balance or quota problem (余额不足 / insufficient balance): retries cannot fix this - top up the account, wait for the quota window to reset, or switch provider/model."
+                    :"";
                 vs_trace(c,"provider-error-limit","provider kept rejecting the request; stopping the turn instead of burning the no-marker recovery budget");
                 snprintf(report,sizeof(report),
-                    "The provider rejected the request %d times in a row (%s), so this turn stopped without executing anything. Gateway rejections are often transient: simply re-issue the request first. If the same error persists across several turns, the conversation context may carry content the gateway refuses (for example truncated multi-byte text); then /compact, /rewind, or /new will clear it.",
-                    VS_MAX_PROVIDER_FAILURE_RETRIES,ans);
+                    "The provider rejected the request %d times in a row (%s), so this turn stopped without executing anything. Gateway rejections are often transient: simply re-issue the request first. If the same error persists across several turns, the conversation context may carry content the gateway refuses (for example truncated multi-byte text); then /compact, /rewind, or /new will clear it.%s",
+                    VS_MAX_PROVIDER_FAILURE_RETRIES,ans,balance_hint);
                 free(ans);ans=dupstr(report);
                 if(!ans){vs_trace(c,"memory-error","could not allocate provider-error failure report");break;}
                 break;
             }
-            {const char *d=getenv("VIBESOLARIS_PROVIDER_RETRY_DELAY_MS");struct timespec ts;long ms=2000L*provider_failures;char *ep=0;
-             /* Overload-style rejections ("model busy, retry later", HTTP 429
-                shapes) need a much longer backoff than generic transport
-                blips: the gateway is saturated, and re-poking it every 2s
-                just extends the congestion window. */
-             if(strstr(ans,"rate limit")||strstr(ans,"too many requests")||strstr(ans,"too many")||strstr(ans,"current model")||strstr(ans,"busy")||strstr(ans,"retry later")||strstr(ans,"load")||strstr(ans,"访问量较大")||strstr(ans,"稍后"))ms=10000L*provider_failures;
+            {const char *d=getenv("VIBESOLARIS_PROVIDER_RETRY_DELAY_MS");struct timespec ts;long ms=2000L*provider_failures;char *ep=0;int ec=vs_provider_error_class(ans);
+             /* Three backoff tiers: generic transport blips 2s/attempt;
+                congestion rejections (rate limits, "model busy", Chinese
+                upstream-busy messages) 10s/attempt so the gateway has time
+                to drain; balance/quota rejections 15s/attempt - they rarely
+                heal on retry, but a slow retry occasionally outlives a
+                quota-window edge.  Capped at 60s either way. */
+             if(ec==VS_PROVIDER_ERR_OVERLOAD)ms=10000L*provider_failures;
+             else if(ec==VS_PROVIDER_ERR_BALANCE)ms=15000L*provider_failures;
              if(ms>60000)ms=60000;
              if(d&&*d){long v=strtol(d,&ep,10);if(ep&&*ep==0&&v>=0&&v<=60000)ms=v;}
              ts.tv_sec=ms/1000;ts.tv_nsec=(long)(ms%1000)*1000000L;while(nanosleep(&ts,&ts)!=0&&errno==EINTR){}}
