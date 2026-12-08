@@ -17,6 +17,11 @@
 #define VS_MAX_NO_MARKER_RECOVERIES 3 /* prose-only responses (no VS_TOOL/VS_FINAL) before the turn stops instead of looping */
 #define VS_MAX_EMPTY_COMPLETION_RETRIES 2 /* empty provider completions (transport-level) nudged+retried before the turn stops; never counted against the no-marker budget */
 #define VS_MAX_PROVIDER_FAILURE_RETRIES 3 /* provider transport/API failures (HTTP 400/5xx envelopes) retried with backoff before the turn stops; gateways such as DeepSeek reject transiently */
+/* Classification of provider-failure messages, driving the retry backoff
+   tier (vs_provider_error_class in agent.c). */
+#define VS_PROVIDER_ERR_GENERIC 0  /* transport blips: 2s * attempt */
+#define VS_PROVIDER_ERR_OVERLOAD 1 /* rate limits / gateway busy (also Chinese 访问量较大/上游/繁忙): 10s * attempt */
+#define VS_PROVIDER_ERR_BALANCE 2  /* account balance/quota (余额不足/insufficient balance): 15s * attempt + explicit report hint */
 #define VS_MAX_PLAN_CONTINUES 16
 #define VS_MIN_PLAN_EXPLORE_ROUNDS 2 /* read-only exploration rounds expected before an Auto-mode plan is adopted */
 #define VS_MAX_PLAN_DEFERRALS 3      /* times an under-researched Auto-mode plan is sent back for verification */
@@ -1015,6 +1020,7 @@ typedef struct {
     int mcp_server_count;
     VSMcpTool mcp_tools[VS_MAX_MCP_TOOLS];
     int mcp_tool_count;
+    int mcp_file_import_done; /* .junie/mcp/mcp.json imported once per context */
 
     VSTraceEvent trace[VS_MAX_TRACE];
     int trace_count;
@@ -1274,6 +1280,9 @@ char *vs_run_command_ctx(VSContext *ctx, const char *cmd, int *exit_code);
 const char *vs_command_shell_name(void);
 char *vs_chat(VSContext *ctx, const char *user_text);
 char *vs_agent_turn(VSContext *ctx, const char *user_text);
+/* Classify a provider-failure message into VS_PROVIDER_ERR_* for the retry
+   backoff tier and the final failure report.  Exported for unit tests. */
+int  vs_provider_error_class(const char *answer);
 char *vs_subagent_run(VSContext *parent, const char *task);
 char *vs_subagent_request_prompt(const char *task);
 int   vs_trace_phase(const char *kind, const char *detail, char *out, size_t cap);
@@ -1314,6 +1323,12 @@ int  vs_mcp_add_http(VSContext *ctx, const char *name, const char *url, const ch
 int  vs_mcp_remove(VSContext *ctx, const char *name);
 int  vs_mcp_refresh_all(VSContext *ctx, int force);
 int  vs_mcp_refresh_server(VSContext *ctx, int index);
+/* Import MCP servers from .junie/mcp/mcp.json (project) and
+   ~/.junie/mcp/mcp.json (user) - the JetBrains Junie MCP layout.  Runs
+   once per context (tracked in ctx->mcp_file_import_done); servers already
+   present in the encrypted config win.  Returns the number of servers
+   appended. */
+int  vs_mcp_import_junie(VSContext *ctx);
 char *vs_mcp_call(VSContext *ctx, const char *server, const char *tool, const char *args_json);
 char *vs_mcp_prompt_fragment(const VSContext *ctx);
 void vs_mcp_shutdown(VSContext *ctx);

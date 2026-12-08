@@ -168,6 +168,47 @@ int main(void){
      CHECK(vs_load_claude_md(&c)==0,"~/.kimi-code/AGENTS.md loads as last-resort fallback");
      CHECK(!strcmp(c.claude_md,"kimi-global-agents"),"Kimi Code global content lands in claude_md");}
 
+    /* 15. JetBrains Junie: .junie/AGENTS.md picked up by the agent slot. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"junie");
+    put(".junie/AGENTS.md","junie-agents-content");
+    CHECK(vs_load_agent_md(&c)==0,".junie/AGENTS.md loads in the agent slot");
+    CHECK(!strcmp(c.agent_md,"junie-agents-content"),".junie/AGENTS.md content lands in agent_md");
+
+    /* 16. Native AGENTS.md still beats Junie's file when both exist. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"junie-pri");
+    put("AGENTS.md","native-wins");put(".junie/AGENTS.md","junie-loses");
+    vs_load_agent_md(&c);
+    CHECK(!strcmp(c.agent_md,"native-wins"),"AGENTS.md has priority over .junie/AGENTS.md");
+
+    /* 17. Junie playbook/guidelines fallbacks in both instruction slots. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"junie-playbook");
+    put(".junie/playbook.md","playbook-content");
+    CHECK(vs_load_agent_md(&c)==0,".junie/playbook.md loads as fallback");
+    CHECK(!strcmp(c.agent_md,"playbook-content"),".junie/playbook.md content lands in agent_md");
+    memset(&c,0,sizeof(c));fresh_dir(&c,"junie-guidelines");
+    put(".junie/guidelines.md","guidelines-content");
+    CHECK(vs_load_claude_md(&c)==0,".junie/guidelines.md loads in the claude slot");
+    CHECK(!strcmp(c.claude_md,"guidelines-content"),".junie/guidelines.md content lands in claude_md");
+
+    /* 18. Junie rule directory: .junie/rules/*.md concatenated. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"junie-rules");
+    put(".junie/rules/style.md","# Junie style\n\nuse junie rules");
+    CHECK(vs_load_agent_md(&c)==0,".junie/rules loads as a concatenated fallback");
+    CHECK(strstr(c.agent_md,"style.md")!=NULL,"junie rule file named in the concatenation");
+    CHECK(strstr(c.agent_md,"use junie rules")!=NULL,"junie rule content present");
+
+    /* 19. Per-agent global fallback: ~/.junie/AGENTS.md is last resort. */
+    memset(&c,0,sizeof(c));fresh_dir(&c,"junie-home");
+    setenv("HOME",c.cwd,1);
+    {char hcwd[512];
+     snprintf(hcwd,sizeof(hcwd),"%s/.junie",c.cwd);
+     if(mkdir(hcwd,0700)!=0)return 2;
+     chdir(hcwd);
+     put("AGENTS.md","junie-global-agents");
+     chdir(c.cwd);
+     CHECK(vs_load_agent_md(&c)==0,"~/.junie/AGENTS.md loads as last-resort fallback");
+     CHECK(!strcmp(c.agent_md,"junie-global-agents"),"Junie global content lands in agent_md");}
+
     /* Restore HOME so nothing else in the process observes the sandbox. */
     unsetenv("HOME");
 

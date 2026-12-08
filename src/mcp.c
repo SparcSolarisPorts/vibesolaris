@@ -218,6 +218,173 @@ static int parse_tools_for_server(VSContext *c,VSMcpServer *s,const char *json)
 {
     const char *p,*arr,*end,*oe;char *name,*desc,*schema;VSMcpTool *t;int count=0;p=strstr(json,"\"tools\"");if(!p)return -1;p=strchr(p,'[');if(!p)return -1;arr=p+1;end=balanced_end(p,'[',']');if(!end)return -1;p=arr;while(p<end&&c->mcp_tool_count<VS_MAX_MCP_TOOLS){p=skip_ws(p);while(p<end&&*p!='{')p++;if(p>=end)break;oe=balanced_end(p,'{','}');if(!oe||oe>end)break;name=json_string_field(p,oe,"name");if(name&&*name){desc=json_string_field(p,oe,"description");schema=json_object_field(p,oe,"inputSchema");t=&c->mcp_tools[c->mcp_tool_count++];memset(t,0,sizeof(*t));mcopy(t->server,sizeof(t->server),s->name);mcopy(t->name,sizeof(t->name),name);mcopy(t->description,sizeof(t->description),desc?desc:"");mcopy(t->input_schema,sizeof(t->input_schema),schema?schema:"{\"type\":\"object\"}");count++;if(desc)free(desc);if(schema)free(schema);}if(name)free(name);p=oe;}s->tools_loaded=1;return count;
 }
+/* ---- JetBrains Junie MCP config import (.junie/mcp/mcp.json) ----
+ *
+ * Junie keeps its MCP servers in .junie/mcp/mcp.json (project) and
+ * ~/.junie/mcp/mcp.json (user) using the standard mcpServers shape:
+ *   {"mcpServers": {"name": {"command": "...", "args": [...], "env": {...}},
+ *                    "remote":  {"url": "https://..."}}}
+ * Imported servers are appended without touching entries already present
+ * in the encrypted config (those win).  The JSON file stays the source of
+ * truth: the import is never persisted back, and runs once per context. */
+
+/* Append K='V' for every "key": "value" string pair inside a JSON object. */
+static void mb_add_env_pairs(MBuf *b,const char *obj,const char *end)
+{
+    const char *p=obj;
+    if(!b||!obj||!end)return;
+    while(p<end){
+        const char *ks,*ke,*vs,*ve;
+        p=strchr(p,'"');
+        if(!p||p>=end)break;
+        ks=p+1;
+        p=skip_string(p);
+        if(p<=ks)break;
+        ke=p-1;
+        p=skip_ws(p);
+        if(p>=end||*p!=':')continue;
+        p=skip_ws(p+1);
+        if(p>=end||*p!='"')continue;
+        vs=p+1;
+        p=skip_string(p);
+        if(p<=vs)break;
+        ve=p-1;
+        mb_addn(b,ks,(size_t)(ke-ks));
+        mb_addn(b,"='",2);
+        mb_addn(b,vs,(size_t)(ve-vs));
+        mb_addn(b,"' ",2);
+    }
+}
+
+/* Append the string elements of a JSON array, each single-quoted so the
+ * joined target survives the /bin/sh -c spawn in start_stdio(). */
+static void mb_add_args_array(MBuf *b,const char *arr,const char *end)
+{
+    const char *p=arr;
+    if(!b||!arr||!end)return;
+    while(p<end){
+        const char *vs,*ve;
+        p=strchr(p,'"');
+        if(!p||p>=end)break;
+        vs=p+1;
+        p=skip_string(p);
+        if(p<=vs)break;
+        ve=p-1;
+        mb_addn(b,"'",1);
+        mb_addn(b,vs,(size_t)(ve-vs));
+        mb_addn(b,"' ",2);
+    }
+}
+
+static int import_mcp_json_text(VSContext *c,const char *text,int added)
+{
+    const char *root,*p,*end,*oe;
+    if(!c||!text)return added;
+    root=strstr(text,"\"mcpServers\"");
+    if(!root)return added;
+    p=skip_ws(root+strlen("\"mcpServers\""));
+    if(*p!=':')return added;
+    p=skip_ws(p+1);
+    if(*p!='{')return added;
+    end=balanced_end(p,'{','}');
+    if(!end)return added;
+    p++;
+    while(p<end){
+        char name[128];
+        size_t nn=0;
+        char *cmd=0,*url=0;
+        p=skip_ws(p);
+        if(p>=end)break;
+        if(*p==','){p++;continue;}
+        if(*p!='"'){p++;continue;}
+        p++;
+        while(p<end&&*p!='"'&&nn<sizeof(name)-1)name[nn++]=*p++;
+        name[nn]=0;
+        if(p<end&&*p=='"')p++;
+        p=skip_ws(p);
+        if(p>=end||*p!=':')continue;
+        p=skip_ws(p+1);
+        if(p>=end||*p!='{')continue;
+        oe=balanced_end(p,'{','}');
+        if(!oe||oe>end)break;
+        cmd=json_string_field(p,oe,"command");
+        url=json_string_field(p,oe,"url");
+        if(*name&&server_index(c,name)<0&&c->mcp_server_count<VS_MAX_MCP_SERVERS){
+            if(url&&*url&&!cmd){
+                VSMcpServer *s=&c->mcp_servers[c->mcp_server_count];
+                char tb[448];
+                memset(s,0,sizeof(*s));
+                init_server_runtime(s);
+                mcopy(s->name,sizeof(s->name),name);
+                s->transport=VS_MCP_HTTP;
+                mcopy(s->target,sizeof(s->target),url);
+                s->enabled=1;
+                c->mcp_server_count++;
+                added++;
+                snprintf(tb,sizeof(tb),"imported Junie MCP server '%s' (HTTP %s) from .junie/mcp/mcp.json",name,url);
+                vs_trace(c,"mcp-config",tb);
+            }else if(cmd&&*cmd){
+                VSMcpServer *s=&c->mcp_servers[c->mcp_server_count];
+                char *env=json_object_field(p,oe,"env");
+                const char *aq=strstr(p,"\"args\"");
+                MBuf target;
+                char tb[448];
+                if(mb_init(&target,256)==0){
+                    if(env&&*env)mb_add_env_pairs(&target,env,env+strlen(env));
+                    mb_add(&target,cmd);
+                    mb_addn(&target," ",1);
+                    if(aq&&aq<oe){
+                        const char *ab=skip_ws(aq+strlen("\"args\""));
+                        if(*ab==':')ab=skip_ws(ab+1);
+                        if(ab<oe&&*ab=='['){
+                            const char *ae=balanced_end(ab,'[',']');
+                            if(ae&&ae<=oe)mb_add_args_array(&target,ab,ae);
+                        }
+                    }
+                    memset(s,0,sizeof(*s));
+                    init_server_runtime(s);
+                    mcopy(s->name,sizeof(s->name),name);
+                    s->transport=VS_MCP_STDIO;
+                    mcopy(s->target,sizeof(s->target),target.p);
+                    s->enabled=1;
+                    c->mcp_server_count++;
+                    added++;
+                    snprintf(tb,sizeof(tb),"imported Junie MCP server '%s' (stdio %s) from .junie/mcp/mcp.json",name,target.p);
+                    vs_trace(c,"mcp-config",tb);
+                    free(target.p);
+                }
+                if(env)free(env);
+            }
+        }
+        if(cmd)free(cmd);
+        if(url)free(url);
+        p=oe;
+    }
+    return added;
+}
+
+int vs_mcp_import_junie(VSContext *c)
+{
+    int added=0;
+    const char *home;
+    char p[VS_MAX_PATH];
+    char *text;
+    if(!c)return 0;
+    if(c->mcp_file_import_done)return 0;
+    c->mcp_file_import_done=1;
+    if(c->cwd[0]){
+        snprintf(p,sizeof(p),"%s/.junie/mcp/mcp.json",c->cwd);
+        text=vs_read_file(p);
+        if(text){added=import_mcp_json_text(c,text,added);free(text);}
+    }
+    home=getenv("HOME");
+    if(home&&*home){
+        snprintf(p,sizeof(p),"%s/.junie/mcp/mcp.json",home);
+        text=vs_read_file(p);
+        if(text){added=import_mcp_json_text(c,text,added);free(text);}
+    }
+    return added;
+}
 int vs_mcp_refresh_server(VSContext *c,int index)
 {
     char *r,b[320];int rc;if(!c||index<0||index>=c->mcp_server_count)return -1;if(vs_cancel_requested(c))return -1;if(!c->mcp_servers[index].enabled)return 0;r=request_server(c,&c->mcp_servers[index],"tools/list",NULL,NULL);if(!r)return -1;if(vs_cancel_requested(c)){free(r);return -1;}rc=parse_tools_for_server(c,&c->mcp_servers[index],r);free(r);
@@ -228,6 +395,9 @@ int vs_mcp_refresh_all(VSContext *c,int force)
 {
     VSMcpTool *previous;int loaded[VS_MAX_MCP_SERVERS],old_count,i,total=0,need=force,failed=0;
     if(!c)return -1;
+    /* Pick up MCP servers declared in Junie's .junie/mcp/mcp.json before
+       enumerating; idempotent (once per context). */
+    (void)vs_mcp_import_junie(c);
     if(vs_cancel_requested(c))return -1;
     if(!force){for(i=0;i<c->mcp_server_count;i++)if(c->mcp_servers[i].enabled&&!c->mcp_servers[i].tools_loaded){need=1;break;}if(!need)return c->mcp_tool_count;}
     previous=(VSMcpTool*)malloc(sizeof(c->mcp_tools));

@@ -4,13 +4,14 @@
  * Projects are authored for many different coding agents.  VibeSolaris
  * honours AGENT.md / CLAUDE.md natively, and picks up the neighbouring
  * conventions (AGENTS.md, GEMINI.md, QWEN.md, .cursorrules, .cursor/rules,
- * Copilot instructions, ...) plus .txt forms and case variants so an
- * existing project can be continued instead of onboarded from scratch.
+ * JetBrains Junie's .junie/AGENTS.md + playbook.md + guidelines.md +
+ * rules/, Copilot instructions, ...) plus .txt forms and case variants so
+ * an existing project can be continued instead of onboarded from scratch.
  * Case variants matter on case-sensitive filesystems (Solaris, Linux).
  *
  * Lookup order per slot: project files (first match wins) -> Cursor-style
- * rule directory (concatenated) -> per-agent global files under $HOME
- * (first match wins). */
+ * and Junie-style rule directories (concatenated) -> per-agent global
+ * files under $HOME (first match wins). */
 #include "vibesolaris.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,12 +84,13 @@ static int load_rule_dir_concat(VSContext *ctx,const char *base,const char *subd
 
 static int scan_instruction_files(VSContext *ctx,
                                   const char *const *proj_names,int proj_count,
-                                  const char *rule_subdir,
+                                  const char *rule_subdir,const char *rule_subdir2,
                                   const char *const *home_names,int home_count,
                                   char *dest,size_t cap) {
     const char *home=getenv("HOME");
     if(load_first_relative(ctx,ctx->cwd,proj_names,proj_count,dest,cap)==0)return 0;
     if(rule_subdir&&load_rule_dir_concat(ctx,ctx->cwd,rule_subdir,dest,cap,8,8*1024)==0)return 0;
+    if(rule_subdir2&&load_rule_dir_concat(ctx,ctx->cwd,rule_subdir2,dest,cap,8,8*1024)==0)return 0;
     if(load_first_relative(ctx,home,home_names,home_count,dest,cap)==0)return 0;
     dest[0]=0;
     vs_refresh_cache_key(ctx);
@@ -100,12 +102,15 @@ int vs_load_agent_md(VSContext *ctx) {
         "AGENT.md","AGENT.MD","AGENTS.md","AGENTS.MD",
         "AGENT.txt","AGENT.TXT","AGENTS.txt","AGENTS.TXT",
         /* DSH-style local overlays */
-        "AGENTS.local.md","AGENT.local.md"
+        "AGENTS.local.md","AGENT.local.md",
+        /* JetBrains Junie conventions (.junie/ directory layout). */
+        ".junie/AGENTS.md",".junie/playbook.md",".junie/guidelines.md"
     };
     static const char *const home[]={
-        ".agents/AGENTS.md"
+        ".agents/AGENTS.md",
+        ".junie/AGENTS.md"
     };
-    return scan_instruction_files(ctx,proj,(int)(sizeof(proj)/sizeof(proj[0])),NULL,home,(int)(sizeof(home)/sizeof(home[0])),ctx->agent_md,sizeof(ctx->agent_md));
+    return scan_instruction_files(ctx,proj,(int)(sizeof(proj)/sizeof(proj[0])),NULL,".junie/rules",home,(int)(sizeof(home)/sizeof(home[0])),ctx->agent_md,sizeof(ctx->agent_md));
 }
 
 int vs_load_claude_md(VSContext *ctx) {
@@ -120,7 +125,9 @@ int vs_load_claude_md(VSContext *ctx) {
         ".cursorrules",".windsurfrules",
         ".github/copilot-instructions.md",
         /* DSH/Claude-style local overlays */
-        "CLAUDE.local.md"
+        "CLAUDE.local.md",
+        /* JetBrains Junie conventions (.junie/ directory layout). */
+        ".junie/AGENTS.md",".junie/playbook.md",".junie/guidelines.md"
     };
     static const char *const home[]={
         /* Per-agent global instruction files, lowest priority. */
@@ -128,7 +135,8 @@ int vs_load_claude_md(VSContext *ctx) {
         ".codex/AGENTS.md",
         ".config/opencode/AGENTS.md",
         ".kimi-code/AGENTS.md",
-        ".gemini/GEMINI.md"
+        ".gemini/GEMINI.md",
+        ".junie/AGENTS.md"
     };
-    return scan_instruction_files(ctx,proj,(int)(sizeof(proj)/sizeof(proj[0])),".cursor/rules",home,(int)(sizeof(home)/sizeof(home[0])),ctx->claude_md,sizeof(ctx->claude_md));
+    return scan_instruction_files(ctx,proj,(int)(sizeof(proj)/sizeof(proj[0])),".cursor/rules",".junie/rules",home,(int)(sizeof(home)/sizeof(home[0])),ctx->claude_md,sizeof(ctx->claude_md));
 }

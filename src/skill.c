@@ -171,16 +171,17 @@ int vs_skill_load_all(VSSkill *skills, int *count, int max, const char *cwd, con
        claude/code/cursor (SKILL.md convention), Qwen Code (.qwen/skills),
        Trae (.trae/skills), Baidu Comate (.comate/skills), MiMoCode
        (.mimocode/skills, personal ~/.config/mimocode/skills), OpenCode
-       (.opencode/skills), Kimi Code (~/.kimi-code/skills). */
+       (.opencode/skills), Kimi Code (~/.kimi-code/skills), JetBrains
+       Junie (.junie/skills, Open Agent Skills format). */
     static const char *const proj_dirs[] = {
         ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills",
         ".qwen/skills", ".trae/skills", ".comate/skills", ".mimocode/skills",
-        ".opencode/skills", ".kimi-code/skills"
+        ".opencode/skills", ".kimi-code/skills", ".junie/skills"
     };
     static const char *const home_dirs[] = {
         ".claude/skills", ".agents/skills", ".cursor/skills", ".codex/skills",
         ".qwen/skills", ".trae/skills", ".comate/skills", ".config/mimocode/skills",
-        ".opencode/skills", ".kimi-code/skills"
+        ".opencode/skills", ".kimi-code/skills", ".junie/skills"
     };
     char p[VS_SKILL_PATH_MAX];
     size_t i;
