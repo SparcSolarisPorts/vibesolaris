@@ -99,6 +99,9 @@ src/gui_scroll.o: src/gui_scroll.c src/gui_scroll.h
 src/stream_sanitize.o: src/stream_sanitize.c src/stream_sanitize.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/stream_sanitize.c -o src/stream_sanitize.o
 
+src/markdown.o: src/markdown.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/markdown.c -o src/markdown.o
+
 src/coordinator.o: src/coordinator.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/coordinator.c -o src/coordinator.o
 
