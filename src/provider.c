@@ -69,6 +69,58 @@ static int json_document_complete(const char *s){
     while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;
     return *p==0;
 }
+/* Look only at direct members, never at content or nested tool output. */
+static const char *json_space(const char *p){while(*p&&isspace((unsigned char)*p))p++;return p;}
+static const char *json_skip_value(const char *p){
+    int depth=0,quoted=0;
+    for(;*p;p++){
+        if(quoted){if(*p=='\\'&&p[1])p++;else if(*p=='"')quoted=0;continue;}
+        if(*p=='"')quoted=1;
+        else if(*p=='{'||*p=='[')depth++;
+        else if(*p=='}'||*p==']'){if(!depth)break;depth--;}
+        else if(*p==','&&!depth)break;
+    }
+    return p;
+}
+static const char *json_member(const char *p,const char *key){
+    size_t n=strlen(key);
+    if(*p++!='{')return NULL;
+    p=json_space(p);
+    while(*p=='"'){
+        const char *a=++p;int match;
+        while(*p&&*p!='"'){if(*p=='\\'&&p[1])p++;p++;}
+        if(!*p)return NULL;
+        match=(size_t)(p-a)==n&&!memcmp(a,key,n);
+        p=json_space(p+1);if(*p++!=':')return NULL;
+        p=json_space(p);if(match)return p;
+        p=json_skip_value(p);if(*p!=',')return NULL;p=json_space(p+1);
+    }
+    return NULL;
+}
+static int json_string_is(const char *p,const char *value){
+    size_t n=strlen(value);return p&&*p=='"'&&!strncmp(p+1,value,n)&&p[n+1]=='"';
+}
+static int context_error(const char *body){
+    const char *e,*code,*type,*msg;char *text,*p;int match=0;
+    if(!body||!json_document_complete(body))return 0;
+    e=json_member(json_space(body),"error");if(!e||*e!='{')return 0;
+    code=json_member(e,"code");type=json_member(e,"type");
+    if(json_string_is(code,"context_length_exceeded")||json_string_is(type,"context_length_exceeded")||
+       json_string_is(code,"context_window_exceeded")||json_string_is(code,"max_context_length_exceeded"))return 1;
+    msg=json_member(e,"message");if(!msg||*msg!='"')return 0;
+    text=json_unescape_string(msg+1);if(!text)return 0;
+    for(p=text;*p;p++)*p=(char)tolower((unsigned char)*p);
+    match=strstr(text,"maximum context length")||strstr(text,"context window exceeded")||
+          strstr(text,"prompt is too long")||strstr(text,"prompt is too large")||
+          strstr(text,"input token count exceeds")||
+          (strstr(text,"input token count")&&strstr(text,"exceeds the maximum"));
+    free(text);return match;
+}
+static char *context_rejection(VSContext *c){
+    c->provider_context_overflow=1;
+    vs_trace(c,"context-overflow","provider rejected the request context length");
+    return dupstr("The provider rejected the request because it exceeds the model context limit.");
+}
 static int http_body_shape_ok(VSProtocolKind proto,const char *resp){
     if(!resp||!*resp)return 0;
     if(strstr(resp,"\"type\":\"error\"")||strstr(resp,"\"type\": \"error\""))return 1;
@@ -779,8 +831,16 @@ static void add_native_tools_openai(VSBuf *b){
     badd(b,"],\"tool_choice\":\"auto\"");
 }
 
+/* Only the final autonomous action/evidence pair participates. Keep
+   ordinary conversation messages and the original task untouched. */
+static const char *final_agent_evidence(const VSContext *c){
+    int n=c->agent_history_count;
+    if(n<3||strcmp(c->agent_history[n-2].role,"assistant")||strcmp(c->agent_history[n-1].role,"user"))return NULL;
+    return c->agent_history[n-1].content;
+}
+
 static char *build_openai_body(VSContext *c,const char *sys,const char *user,int streaming){
-    VSBuf b;int i,first=1,astart;char *x,*t,*e;const char *mime;
+    VSBuf b;int i,first=1,astart;char *x,*t,*e;const char *mime,*evidence=final_agent_evidence(c);
     if(binit(&b,8192)!=0)return NULL;
     if(vs_cancel_requested(c)){free(b.p);return NULL;}
     badd(&b,"{\"model\":");bquoted(&b,c->provider.model);badd(&b,",\"messages\":[");
@@ -788,9 +848,9 @@ static char *build_openai_body(VSContext *c,const char *sys,const char *user,int
         first=0;badd(&b,"{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":");bquoted(&b,sys);badd(&b,",\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}}]}");
     } else add_openai_msg(&b,"system",sys,&first);
     for(i=0;i<c->history_count;i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}add_openai_msg(&b,c->history[i].role,c->history[i].content,&first);}
-    for(i=0;i<c->agent_history_count;i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}add_openai_msg(&b,c->agent_history[i].role,c->agent_history[i].content,&first);}
+    for(i=0;i<c->agent_history_count-(evidence!=NULL);i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}add_openai_msg(&b,c->agent_history[i].role,c->agent_history[i].content,&first);}
     if(!first)badd(&b,",");
-    badd(&b,"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");bquoted(&b,user);badd(&b,"}");
+    badd(&b,"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");if(evidence){bquoted(&b,evidence);badd(&b,"},{\"type\":\"text\",\"text\":");}bquoted(&b,user);badd(&b,"}");
     astart=c->attachment_send_from;if(astart<0||astart>c->attachment_count)astart=0;
     for(i=astart;i<c->attachment_count;i++){
         if(vs_cancel_requested(c)){free(b.p);return NULL;}
@@ -811,7 +871,7 @@ static char *build_openai_body(VSContext *c,const char *sys,const char *user,int
 }
 
 static char *build_claude_body(VSContext *c,const char *sys,const char *user,int streaming,int no_thinking){
-    VSBuf b;int i,first=1,astart;char *x,*t;const char *mime;
+    VSBuf b;int i,first=1,astart;char *x,*t;const char *mime,*evidence=final_agent_evidence(c);
     if(binit(&b,8192)!=0)return NULL;
     if(vs_cancel_requested(c)){free(b.p);return NULL;}
     badd(&b,"{\"model\":");bquoted(&b,c->provider.model);badd(&b,",\"max_tokens\":8192");
@@ -829,10 +889,10 @@ static char *build_claude_body(VSContext *c,const char *sys,const char *user,int
     badd(&b,",\"system\":[{\"type\":\"text\",\"text\":");bquoted(&b,sys);if(c->cache_enabled)badd(&b,",\"cache_control\":{\"type\":\"ephemeral\"}");badd(&b,"}],\"messages\":[");
     {int total_hist=c->history_count+c->agent_history_count,hist_idx=0;
     for(i=0;i<c->history_count;i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}if(!first)badd(&b,",");first=0;hist_idx++;badd(&b,"{\"role\":");bquoted(&b,!strcmp(c->history[i].role,"assistant")?"assistant":"user");if(c->cache_enabled&&hist_idx==total_hist){badd(&b,",\"content\":[{\"type\":\"text\",\"text\":");bquoted(&b,c->history[i].content);badd(&b,",\"cache_control\":{\"type\":\"ephemeral\"}}]}");}else{badd(&b,",\"content\":");bquoted(&b,c->history[i].content);badd(&b,"}");}}
-    for(i=0;i<c->agent_history_count;i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}if(!first)badd(&b,",");first=0;hist_idx++;badd(&b,"{\"role\":");bquoted(&b,!strcmp(c->agent_history[i].role,"assistant")?"assistant":"user");if(c->cache_enabled&&hist_idx==total_hist){badd(&b,",\"content\":[{\"type\":\"text\",\"text\":");bquoted(&b,c->agent_history[i].content);badd(&b,",\"cache_control\":{\"type\":\"ephemeral\"}}]}");}else{badd(&b,",\"content\":");bquoted(&b,c->agent_history[i].content);badd(&b,"}");}}
+    for(i=0;i<c->agent_history_count-(evidence!=NULL);i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}if(!first)badd(&b,",");first=0;hist_idx++;badd(&b,"{\"role\":");bquoted(&b,!strcmp(c->agent_history[i].role,"assistant")?"assistant":"user");if(c->cache_enabled&&hist_idx==total_hist){badd(&b,",\"content\":[{\"type\":\"text\",\"text\":");bquoted(&b,c->agent_history[i].content);badd(&b,",\"cache_control\":{\"type\":\"ephemeral\"}}]}");}else{badd(&b,",\"content\":");bquoted(&b,c->agent_history[i].content);badd(&b,"}");}}
     }
     if(!first)badd(&b,",");
-    badd(&b,"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");bquoted(&b,user);badd(&b,"}");
+    badd(&b,"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");if(evidence){bquoted(&b,evidence);if(c->cache_enabled)badd(&b,",\"cache_control\":{\"type\":\"ephemeral\"}");badd(&b,"},{\"type\":\"text\",\"text\":");}bquoted(&b,user);badd(&b,"}");
     astart=c->attachment_send_from;if(astart<0||astart>c->attachment_count)astart=0;
     for(i=astart;i<c->attachment_count;i++){
         if(vs_cancel_requested(c)){free(b.p);return NULL;}
@@ -855,7 +915,9 @@ typedef struct {
     size_t line_scanned;   /* bytes already known newline-free: skip rescanning
                               them on every chunk, keeping multi-chunk lines O(n)
                               instead of O(chunks x line_len). */
-    int saw_sse,done,error,callback_failed,usage_seen,saw_thinking;
+    char raw_prefix[8192];
+    size_t raw_len;
+    int saw_sse,done,finished_choice,error,usage_seen,saw_thinking,context_overflow;
     long stream_input,stream_output,stream_total,stream_cache_read,stream_cache_write;
     int stream_total_seen;
 } ProviderStream;
@@ -864,17 +926,21 @@ static int stream_emit(ProviderStream *s,const char *text)
 {
     if(!s||!text||!*text)return 0;
     if(badd(&s->answer,text)!=0){s->error=1;return -1;}
-    if(s->ctx&&s->ctx->stream_callback&&s->ctx->stream_callback(s->ctx->stream_callback_data,text,strlen(text))!=0){s->callback_failed=1;s->error=1;return -1;}
+    if(s->ctx&&s->ctx->stream_callback&&s->ctx->stream_callback(s->ctx->stream_callback_data,text,strlen(text))!=0){s->error=1;return -1;}
     return 0;
 }
 static void stream_event(ProviderStream *s,const char *data)
 {
     char *part;
+    const char *root,*type,*value;
     if(!s||!data||!*data||s->done)return;
     s->saw_sse=1;
     if(!strcmp(data,"[DONE]")){s->done=1;return;}
-    if(strstr(data,"\"type\":\"error\"")||strstr(data,"\"type\": \"error\"")){s->error=1;return;}
+    if(context_error(data)){s->context_overflow=s->error=1;return;}
+    root=json_space(data);type=json_member(root,"type");value=json_member(root,"error");
+    if(json_string_is(type,"error")||(value&&*value=='{')){s->error=1;return;}
     if(s->protocol==VS_PROTOCOL_ANTHROPIC){
+        if(json_string_is(type,"message_stop")){s->done=1;return;}
         /* Anthropic SSE reports input in message_start and output in
            message_delta. Do not treat each delta as a separate request. */
         if(strstr(data,"\"message_start\"")){
@@ -899,6 +965,11 @@ static void stream_event(ProviderStream *s,const char *data)
             part=extract_string_field(data,"\"text\"");if(part){stream_emit(s,part);free(part);}
         }
     }else {
+        value=json_member(root,"choices");
+        if(value&&*value=='['){
+            value=json_member(json_space(value+1),"finish_reason");
+            if(value&&*value=='"')s->finished_choice=1;
+        }
         if(strstr(data,"\"prompt_tokens\"")||strstr(data,"\"completion_tokens\"")||strstr(data,"\"total_tokens\"")){
             if(strstr(data,"\"prompt_tokens\""))s->stream_input=extract_long(data,"\"prompt_tokens\"");
             if(strstr(data,"\"completion_tokens\""))s->stream_output=extract_long(data,"\"completion_tokens\"");
@@ -922,6 +993,10 @@ static int provider_stream_chunk(void *userdata,const char *data,size_t len)
 {
     ProviderStream *s=(ProviderStream*)userdata;size_t i,start=0;char *q;size_t need;int failed=0;
     if(!s||!data)return -1;
+    if(!s->saw_sse&&s->raw_len<sizeof(s->raw_prefix)-1){
+        size_t n=sizeof(s->raw_prefix)-1-s->raw_len;if(n>len)n=len;
+        memcpy(s->raw_prefix+s->raw_len,data,n);s->raw_len+=n;s->raw_prefix[s->raw_len]=0;
+    }
     need=s->line_len+len+1;if(need>s->line_cap){size_t cap=s->line_cap?s->line_cap:1024;while(cap<need)cap*=2;if(cap>VS_MAX_HTTP_RESPONSE)return -1;q=(char*)realloc(s->line,cap);if(!q)return -1;s->line=q;s->line_cap=cap;}
     memcpy(s->line+s->line_len,data,len);s->line_len+=len;s->line[s->line_len]=0;
     /* Every line up to and including the failing one is consumed here: an aborted
@@ -946,7 +1021,7 @@ static void stream_capture_usage(ProviderStream *s){
     capture_usage(s->ctx,usage);
 }
 static int provider_stream_success(const ProviderStream *s)
-{return s&&s->saw_sse&&!s->error&&s->answer.len>0;}
+{return s&&s->saw_sse&&!s->error&&(s->done||s->finished_choice)&&s->answer.len>0;}
 static void stream_empty_note(const ProviderStream *ps,VSContext *c){
     char eb[320];
     if(!ps||!c)return;
@@ -958,15 +1033,46 @@ static void stream_empty_note(const ProviderStream *ps,VSContext *c){
 __attribute__((weak)) int vs_http_post_stream_ctx(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,VSHTTPChunkCallback callback,void *userdata){(void)ctx;(void)url;(void)headers;(void)nheaders;(void)body;(void)status;(void)callback;(void)userdata;return -1;}
 #endif
 
+/* NULL means it is safe to attempt the plain request: no text was accepted. */
+static char *try_provider_stream(VSContext *c,const char *endpoint,const char *headers[],int nh,const char *body,long *status)
+{
+    ProviderStream ps={0};
+    char *out=NULL;
+    int rc;
+    if(vs_cancel_requested(c)){c->provider_stream_interrupted=1;return dupstr("Stopped by user.");}
+    ps.ctx=c;ps.protocol=c->provider.protocol;
+    if(binit(&ps.answer,256)!=0)return NULL;
+    vs_trace(c,"http-wait","request sent; waiting for provider response");
+    rc=vs_http_post_stream_ctx(c,endpoint,headers,nh,body,status,provider_stream_chunk,&ps);
+    if(rc==0&&!ps.error&&!vs_cancel_requested(c))provider_stream_finish(&ps);
+    stream_capture_usage(&ps);
+    if(vs_cancel_requested(c)){
+        c->provider_stream_interrupted=1;
+        out=dupstr("Stopped by user.");
+    }else if(!ps.answer.len&&(ps.context_overflow||(!ps.saw_sse&&ps.raw_len<sizeof(ps.raw_prefix)-1&&context_error(ps.raw_prefix)))){
+        out=context_rejection(c);
+    }else if(rc==0&&*status<400&&provider_stream_success(&ps)){
+        c->stream_empty_streak=0;
+        out=ps.answer.p;ps.answer.p=NULL;
+        vs_trace(c,"http-result","streaming provider response received");
+    }else if(ps.answer.len){
+        c->provider_stream_interrupted=1;
+        vs_trace(c,"stream-interrupted","partial text discarded; no fallback request");
+        out=dupstr("Streaming provider response failed.");
+    }else if(rc==0&&*status<400&&(ps.done||ps.finished_choice))stream_empty_note(&ps,c);
+    free(ps.answer.p);free(ps.line);
+    return out;
+}
+
 static char *build_gemini_body(VSContext *c,const char *sys,const char *user){
-    VSBuf b;int i,first=1,astart;char *x,*t;const char *mime;
+    VSBuf b;int i,first=1,astart;char *x,*t;const char *mime,*evidence=final_agent_evidence(c);
     if(binit(&b,8192)!=0)return NULL;
     if(vs_cancel_requested(c)){free(b.p);return NULL;}
     badd(&b,"{\"system_instruction\":{\"parts\":[{\"text\":");bquoted(&b,sys);badd(&b,"}]},\"contents\":[");
     for(i=0;i<c->history_count;i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}if(!first)badd(&b,",");first=0;badd(&b,"{\"role\":");bquoted(&b,!strcmp(c->history[i].role,"assistant")?"model":"user");badd(&b,",\"parts\":[{\"text\":");bquoted(&b,c->history[i].content);badd(&b,"}]}");}
-    for(i=0;i<c->agent_history_count;i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}if(!first)badd(&b,",");first=0;badd(&b,"{\"role\":");bquoted(&b,!strcmp(c->agent_history[i].role,"assistant")?"model":"user");badd(&b,",\"parts\":[{\"text\":");bquoted(&b,c->agent_history[i].content);badd(&b,"}]}");}
+    for(i=0;i<c->agent_history_count-(evidence!=NULL);i++){if(vs_cancel_requested(c)){free(b.p);return NULL;}if(!first)badd(&b,",");first=0;badd(&b,"{\"role\":");bquoted(&b,!strcmp(c->agent_history[i].role,"assistant")?"model":"user");badd(&b,",\"parts\":[{\"text\":");bquoted(&b,c->agent_history[i].content);badd(&b,"}]}");}
     if(!first)badd(&b,",");
-    badd(&b,"{\"role\":\"user\",\"parts\":[{\"text\":");bquoted(&b,user);badd(&b,"}");
+    badd(&b,"{\"role\":\"user\",\"parts\":[{\"text\":");if(evidence){bquoted(&b,evidence);badd(&b,"},{\"text\":");}bquoted(&b,user);badd(&b,"}");
     astart=c->attachment_send_from;if(astart<0||astart>c->attachment_count)astart=0;
     for(i=astart;i<c->attachment_count;i++){
         if(vs_cancel_requested(c)){free(b.p);return NULL;}
@@ -1130,6 +1236,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
     const char *h[5];
     char auth[VS_OAUTH_TOKEN_MAX+64],apiheader[VS_OAUTH_TOKEN_MAX+64],oauth_err[512];
     const char *credential;long status=0;int nh=0;int use_claude_oauth=0;
+    c->provider_context_overflow=c->provider_stream_interrupted=0;
     c->provider_cached_tokens=0;c->provider_cache_read_tokens=0;c->provider_cache_write_tokens=0;c->provider_input_tokens=0;c->provider_output_tokens=0;c->provider_total_tokens=0;vs_refresh_cache_key(c);
     { char tb[512]; snprintf(tb,sizeof(tb),"provider=%s protocol=%s model=%s",c->provider.name,vs_protocol_name(c->provider.protocol),c->provider.model); vs_trace(c,"model-request",tb); }
 
@@ -1146,7 +1253,8 @@ static char *vs_chat_impl(VSContext *c,const char *user){
         if(resp)vs_trace(c,"http-result","provider response received");
         free(u);free(body);free(sys);
         if(!resp)return dupstr(vs_cancel_requested(c)?"Stopped by user.":"HTTP request failed");
-        if(!http_body_shape_ok(c->provider.protocol,resp)){
+        if(context_error(resp)){free(resp);return context_rejection(c);}
+    if(!http_body_shape_ok(c->provider.protocol,resp)){
             char tb[192];int trunc=(int)strlen(resp)>0&&resp[strlen(resp)-1]!='}';
             snprintf(tb,sizeof(tb),"malformed provider response (HTTP %ld, %zu bytes%s); treating as a provider error",status,strlen(resp),trunc?", body appears truncated":"");
             vs_trace(c,"malformed-response",tb);free(resp);
@@ -1192,11 +1300,8 @@ static char *vs_chat_impl(VSContext *c,const char *user){
             snprintf(auth,sizeof(auth),"Authorization: Bearer %s",credential);h[nh++]=auth;
         }
         h[nh++]="anthropic-version: 2023-06-01";
-        vs_trace(c,"http-wait","request sent; waiting for provider response");
-        {
-            ProviderStream ps;memset(&ps,0,sizeof(ps));ps.ctx=c;ps.protocol=VS_PROTOCOL_ANTHROPIC;
-            if(binit(&ps.answer,256)==0){int src=vs_http_post_stream_ctx(c,endpoint,h,nh,body,&status,provider_stream_chunk,&ps);provider_stream_finish(&ps);if(src==0&&provider_stream_success(&ps)){c->stream_empty_streak=0;stream_capture_usage(&ps);free(body);free(endpoint);free(sys);out=ps.error?dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed."):ps.answer.p;free(ps.line);if(out&&*out)vs_trace(c,"http-result","streaming provider response received");return out?out:dupstr("HTTP request failed");}if(ps.error&&ps.answer.len>0&&!ps.callback_failed){free(body);free(endpoint);free(sys);out=dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed.");free(ps.answer.p);free(ps.line);return out;}stream_empty_note(&ps,c);stream_capture_usage(&ps);free(ps.answer.p);free(ps.line);}
-        }
+        out=try_provider_stream(c,endpoint,h,nh,body,&status);
+        if(out||c->provider_stream_interrupted||c->provider_context_overflow){free(body);free(endpoint);free(sys);return out;}
         }
         free(body);body=build_claude_body(c,sys,user,0,0);if(!body){free(endpoint);free(sys);return dupstr("Request is too large or memory is exhausted");}
         h[0]="Content-Type: application/json";
@@ -1206,6 +1311,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
             snprintf(auth,sizeof(auth),"Authorization: Bearer %s",credential);h[1]=auth;h[2]="anthropic-version: 2023-06-01";resp=vs_http_post_ctx(c,endpoint,h,3,body,&status);
         }
         if(resp)vs_trace(c,"http-result","provider response received");
+        if(context_error(resp)){free(resp);free(body);free(endpoint);free(sys);return context_rejection(c);}
         trace_anthropic_shape(c,resp,"provider-shape");
         /* Empty completion with nothing actionable in it: thinking-budget
            exhaustion at the gateway, or a provider that thinks internally but
@@ -1218,7 +1324,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
            &&!anthropic_error_envelope(resp)
            &&!c->thinking_disabled_ignored){
             char *resp2=0;long st2=0;
-            if(status>=400&&status<500&&status!=429){char eb[224];snprintf(eb,sizeof(eb),"%s API error: streaming request rejected by the gateway (HTTP %ld); the identical body was not retried non-streamed.",c->provider.protocol==VS_PROTOCOL_ANTHROPIC?"Anthropic":"OpenAI-compatible",status);vs_trace(c,"provider-error",eb);free(body);free(endpoint);free(sys);return dupstr(eb);}free(body);body=build_claude_body(c,sys,user,0,1);
+            if(status>=400&&status<500&&status!=429){char eb[224];snprintf(eb,sizeof(eb),"%s API error: streaming request rejected by the gateway (HTTP %ld); the identical body was not retried non-streamed.",c->provider.protocol==VS_PROTOCOL_ANTHROPIC?"Anthropic":"OpenAI-compatible",status);vs_trace(c,"provider-error",eb);free(resp);free(body);free(endpoint);free(sys);return dupstr(eb);}free(body);body=build_claude_body(c,sys,user,0,1);
             if(body){resp2=vs_http_post_ctx(c,endpoint,h,3,body,&st2);
                 if(resp2&&*resp2){
                     /* Track gateways that ignore the disabled-thinking hint: their
@@ -1226,11 +1332,12 @@ static char *vs_chat_impl(VSContext *c,const char *user){
                        round for zero benefit.  After two consecutive futile
                        retries, stop sending them (thinking-as-answer still
                        surfaces any directives parked in the thinking). */
+                    if(context_error(resp2)){free(resp);free(resp2);free(body);free(endpoint);free(sys);return context_rejection(c);}
                     if(!strstr(resp2,"\"type\":\"text\"")){
                         c->thinking_retry_futile++;
                         if(c->thinking_retry_futile>=2){c->thinking_disabled_ignored=1;vs_trace(c,"thinking-disabled-ignored","gateway returns thinking-only output even with thinking disabled; skipping future thinking-disabled retries");}
                     }else c->thinking_retry_futile=0;
-                    {char tb[160];snprintf(tb,sizeof(tb),"empty completion; retried with thinking disabled (status %ld)",st2);vs_trace(c,"thinking-disabled-retry",tb);free(resp);resp=resp2;trace_anthropic_shape(c,resp,"provider-shape-retry");}}}
+                    {char tb[160];snprintf(tb,sizeof(tb),"empty completion; retried with thinking disabled (status %ld)",st2);vs_trace(c,"thinking-disabled-retry",tb);free(resp);resp=resp2;status=st2;trace_anthropic_shape(c,resp,"provider-shape-retry");}}else free(resp2);}
         }else if(resp&&strstr(resp,"\"type\":\"text\""))c->thinking_retry_futile=0;
     }else{
         const int bypass_stream=c->stream_empty_streak>=3;
@@ -1240,11 +1347,8 @@ static char *vs_chat_impl(VSContext *c,const char *user){
         snprintf(auth,sizeof(auth),"Authorization: Bearer %s",credential);
         if(!bypass_stream){
         h[0]="Content-Type: application/json";h[1]=auth;h[2]="Accept: text/event-stream";
-        vs_trace(c,"http-wait","request sent; waiting for provider response");
-        {
-            ProviderStream ps;memset(&ps,0,sizeof(ps));ps.ctx=c;ps.protocol=VS_PROTOCOL_OPENAI;
-            if(binit(&ps.answer,256)==0){int src=vs_http_post_stream_ctx(c,endpoint,h,3,body,&status,provider_stream_chunk,&ps);provider_stream_finish(&ps);if(src==0&&provider_stream_success(&ps)){c->stream_empty_streak=0;stream_capture_usage(&ps);free(body);free(endpoint);free(sys);out=ps.error?dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed"):ps.answer.p;free(ps.line);if(out&&*out)vs_trace(c,"http-result","streaming provider response received");return out?out:dupstr("HTTP request failed");}if(ps.error&&ps.answer.len>0&&!ps.callback_failed){free(body);free(endpoint);free(sys);out=dupstr(vs_cancel_requested(c)?"Stopped by user.":"Streaming provider response failed");free(ps.answer.p);free(ps.line);return out;}stream_empty_note(&ps,c);stream_capture_usage(&ps);free(ps.answer.p);free(ps.line);}
-        }
+        out=try_provider_stream(c,endpoint,h,3,body,&status);
+        if(out||c->provider_stream_interrupted||c->provider_context_overflow){free(body);free(endpoint);free(sys);return out;}
         }
         if(status>=400&&status<500&&status!=429){char eb[224];snprintf(eb,sizeof(eb),"%s API error: streaming request rejected by the gateway (HTTP %ld); the identical body was not retried non-streamed.",c->provider.protocol==VS_PROTOCOL_ANTHROPIC?"Anthropic":"OpenAI-compatible",status);vs_trace(c,"provider-error",eb);free(body);free(endpoint);free(sys);return dupstr(eb);}free(body);body=build_openai_body(c,sys,user,0);if(!body){free(endpoint);free(sys);return dupstr("Request is too large or memory is exhausted");}
         h[0]="Content-Type: application/json";h[1]=auth;
@@ -1253,6 +1357,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
     }
     free(endpoint);free(body);free(sys);
     if(!resp)return dupstr(vs_cancel_requested(c)?"Stopped by user.":"HTTP request failed");
+    if(context_error(resp)){free(resp);return context_rejection(c);}
     if(!http_body_shape_ok(c->provider.protocol,resp)){
         char tb[192];int trunc=(int)strlen(resp)>0&&resp[strlen(resp)-1]!='}';
         snprintf(tb,sizeof(tb),"malformed provider response (HTTP %ld, %zu bytes%s); treating as a provider error",status,strlen(resp),trunc?", body appears truncated":"");
@@ -1262,7 +1367,7 @@ static char *vs_chat_impl(VSContext *c,const char *user){
     capture_usage(c,resp);out=c->provider.protocol==VS_PROTOCOL_ANTHROPIC?extract_anthropic_answer(c,resp):extract_openai_answer(c,resp);
     maybe_hint_native_tools_rejection(c,resp,&out);
     if(out&&*out){const char *q=out;while(*q==' '||*q=='\t'||*q=='\n'||*q=='\r')q++;if(!*q){free(out);out=NULL;}}
-    if(!out||!*out){free(out);vs_trace(c,"stream-empty","provider returned an empty completion (no text content); check the model/gateway configuration if this repeats");out=dupstr("The provider returned an empty response with no text content. If this repeats, check the model and gateway configuration.");return out;}
+    if(!out||!*out){free(out);free(resp);vs_trace(c,"stream-empty","provider returned an empty completion (no text content); check the model/gateway configuration if this repeats");out=dupstr("The provider returned an empty response with no text content. If this repeats, check the model and gateway configuration.");return out;}
     trace_output_reasoning(c,resp,out);free(resp);return out;
 }
 

@@ -10,7 +10,7 @@ static int chats=0,batch_seen=0,range_seen=0,persisted=0;
 static char root[512],file1[640],file2[640];
 static char *d(const char*s){size_t n=strlen(s);char*p=(char*)malloc(n+1);if(p)memcpy(p,s,n+1);return p;}
 static char *read_all(const char *p){FILE*f=fopen(p,"rb");long n;char*b;if(!f)return NULL;fseek(f,0,SEEK_END);n=ftell(f);rewind(f);b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return NULL;}if(n)fread(b,1,(size_t)n,f);b[n]=0;fclose(f);return b;}
-char *vs_chat(VSContext*c,const char*p){char b[2048];(void)c;chats++;
+char *vs_chat(VSContext*c,const char*p){char b[2048];if(c->agent_history_count>1)p=c->agent_history[c->agent_history_count-1].content;chats++;
     if(chats==1){snprintf(b,sizeof(b),"[[VS_TOOL list task_id=\"1\" path=\"%s\" depth=\"1\" limit=\"20\"]]\n[[VS_TOOL search task_id=\"1\" path=\"%s\" query=\"needle\" limit=\"20\"]]",root,root);return d(b);}
     if(chats==2){if(strstr(p,"BATCH_TOOL_RESULT")&&strstr(p,"needle")&&strstr(p,"a.txt")&&strstr(p,"b.txt"))batch_seen=1;snprintf(b,sizeof(b),"[[VS_TOOL read task_id=\"1\" path=\"%s\" start_line=\"2\" max_lines=\"1\"]]",file1);return d(b);}
     if(chats==3){if(strstr(p,"lines 2-2")&&strstr(p,"needle is here")&&!strstr(p,"first line\nthird line"))range_seen=1;return d("[[VS_TOOL todo task_id=\"1\" items=\"first|second\"]]");}

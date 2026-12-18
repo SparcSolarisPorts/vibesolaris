@@ -45,6 +45,7 @@ char *vs_shell_quote(const char *s){const char *p;size_t n=2;char *o,*w;if(!s)s=
 
 char *vs_chat(VSContext*c,const char*p){char b[4096];(void)c;chats++;
     if(chats==1){snprintf(b,sizeof(b),"[[VS_TOOL run task_id=\"1\" cmd=\"rm -rf /tmp/vibesolaris-enforce-dir\"]]\n[[VS_TOOL run task_id=\"2\" cmd=\"sudo rm -rf /\"]]\n[[VS_TOOL run task_id=\"3\" cmd=\"echo permitted-work\"]]\n[[VS_TOOL write task_id=\"4\" path=\"%s\" content=\"ok\"]]",sentinel);return d(b);}
+    if(c->agent_history_count>1)p=c->agent_history[c->agent_history_count-1].content;
     if(strstr(p,"denied by a permission rule"))deny_seen=1;
     if(strstr(p,"blocked by Auto Mode"))block_seen=1;
     if(strstr(p,"OK: file written"))write_seen=1;

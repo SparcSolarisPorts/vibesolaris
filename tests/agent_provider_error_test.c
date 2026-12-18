@@ -36,7 +36,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int chats=0,fails=0;
+static int chats=0,fails=0,runs=0;
+static char overflow_prompt[8192];
+static size_t overflow_bytes;
+static int overflow_cursor;
 static char root[512];
 
 #define CHECK(c,m) do{ if(!(c)){fprintf(stderr,"FAIL: %s\n",m);fails++;} else printf("ok: %s\n",m);}while(0)
@@ -51,6 +54,33 @@ char *vs_chat(VSContext*c,const char*prompt){
     /* Turn 2: one transient transport failure, then a normal directive. */
     if(chats==4)return d("HTTP request failed");
     if(chats==5)return d("[[VS_FINAL]]recovered after the transient failure");
+    if(chats==6){
+        c->provider_stream_interrupted=1;
+        return d("[[VS_TOOL run task_id=\"1\" cmd=\"printf interrupted\"]" "]");
+    }
+    if(chats>=7&&chats<=9){
+        snprintf(b,sizeof(b),"[[VS_TOOL run task_id=\"1\" cmd=\"printf evidence-%d\"]" "]",chats-6);
+        return d(b);
+    }
+    if(chats>=10&&chats<=12){
+        const int count=c->agent_history_count;
+        CHECK(count==7-2*(chats-10),"overflow keeps complete pairs (7, 5, 3 messages)");
+        CHECK(count>=3&&strstr(c->agent_history[0].content,"retain the original task")&&
+              strstr(c->agent_history[count-2].content,"evidence-3")&&
+              strstr(c->agent_history[count-1].content,"evidence-3"),"overflow retains the root, latest action and latest evidence");
+        if(chats==10){
+            CHECK(strlen(prompt)<sizeof(overflow_prompt),"scripted prompt fits the comparison buffer");
+            snprintf(overflow_prompt,sizeof(overflow_prompt),"%s",prompt);
+            overflow_cursor=c->attachment_send_from;
+            CHECK(overflow_cursor==1,"successful rounds advance the attachment cursor");
+        }else{
+            CHECK(c->agent_history_bytes<overflow_bytes,"context retry strictly reduces history bytes");
+            CHECK(!strcmp(prompt,overflow_prompt)&&c->attachment_send_from==overflow_cursor,"context retry preserves prompt and attachment cursor");
+        }
+        overflow_bytes=c->agent_history_bytes;
+        c->provider_context_overflow=1;
+        return d("The provider rejected the request because it exceeds the model context limit.");
+    }
     return d("[[VS_FINAL]]unexpected chat");}
 
 /* ---- stubs (same set as agent_auto_plan_rearm_test.c) ---- */
@@ -70,7 +100,7 @@ int vs_is_image_path(const char*p){(void)p;return 1;}
 void vs_cache_invalidate(VSContext*c,const char*p){(void)c;(void)p;}
 int vs_write_file(const char*p,const char*t){(void)p;(void)t;return 0;}
 const char *vs_command_shell_name(void){return "/bin/sh";}
-char *vs_run_command_ctx(VSContext*c,const char*cmd,int*st){(void)c;(void)cmd;*st=0;return d("ok");}
+char *vs_run_command_ctx(VSContext*c,const char*cmd,int*st){(void)c;runs++;*st=0;return d(cmd);}
 char *vs_run_command(const char*cmd,int*st){return vs_run_command_ctx(NULL,cmd,st);}
 int vs_cancel_requested(const VSContext*c){(void)c;return 0;}
 static char *stub_text(const char *s){return d(s);}
@@ -113,6 +143,28 @@ int main(void){
     out=vs_agent_turn(&c,"ok");
     CHECK(chats==5,"transient failure retried once, then the turn proceeds");
     CHECK(out&&strstr(out,"recovered after the transient failure"),"turn 2 completes via the post-retry response");
+    free(out);
+
+    /* A partially delivered directive is never executed or retried. */
+    {
+        VSTaskRecord task={0};
+        task.id=1;
+        strcpy(task.title,"Provider failure recovery");
+        CHECK(vs_workflow_set_plan(&c.workflow,"Provider recovery test",&task,1)==0&&
+              vs_workflow_accept(&c.workflow)==0,"test plan is accepted");
+    }
+    c.attachment_count=1;
+    strcpy(c.attachments[0].path,"fixture.png");
+    out=vs_agent_turn(&c,"run the authorized check");
+    CHECK(chats==6&&runs==0&&c.provider_stream_interrupted,"interrupted output never dispatches or retries");
+    CHECK(c.attachment_send_from==0,"interrupted output never advances the attachment cursor");
+    free(out);
+
+    /* The provider keeps rejecting the continuation: shrink only on the
+       typed retry path and stop after two complete-pair reductions. */
+    out=vs_agent_turn(&c,"retain the original task while running checks");
+    CHECK(chats==12&&runs==3,"overflow performs exactly two retries and never replays commands");
+    CHECK(out&&strstr(out,"model context limit"),"exhausted overflow retains its specific diagnostic");
     free(out);
 
     /* ---- vs_provider_error_class: backoff tier classification ----

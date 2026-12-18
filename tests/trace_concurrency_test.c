@@ -27,6 +27,7 @@ char *vs_http_post_ctx(VSContext *c,const char *u,const char *h[],int n,const ch
 int vs_http_post_stream_ctx(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,VSHTTPChunkCallback callback,void *userdata){(void)ctx;(void)url;(void)headers;(void)nheaders;(void)body;(void)status;(void)callback;(void)userdata;return -1;}
 const char *vs_command_shell_name(void){return "sh";}
 void vs_refresh_cache_key(VSContext *c){(void)c;}
+char *vs_read_file(const char *p){(void)p;return NULL;}
 char *vs_cached_read_file(VSContext *c,const char *p){(void)c;(void)p;return NULL;}
 char *vs_cached_base64_file(VSContext *c,const char *p,size_t *n){(void)c;(void)p;if(n)*n=0;return NULL;}
 int vs_cancel_requested(const VSContext *c){(void)c;return 0;}

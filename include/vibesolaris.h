@@ -1083,7 +1083,8 @@ typedef struct {
     /* Set when the checkpoint was (re)built during this turn; continuation
        prompts resend the full state only while this is set, so a multi-round
        turn does not pay the full checkpoint cost on every round. */
-    int checkpoint_fresh;
+    int provider_context_overflow; /* transient structured provider rejection */
+    int provider_stream_interrupted; /* transient: do not retry or dispatch partial replies */
 
     /* Attachments are one-shot within an autonomous turn.  The first request
        sends the user's attachments; later rounds send only newly loaded images. */
@@ -1217,6 +1218,10 @@ void vs_workflow_init(VSWorkflow *workflow);
    plan (state untouched, acceptance retained), -1 when invalid. */
 int  vs_workflow_set_plan(VSWorkflow *workflow, const char *title, const VSTaskRecord *tasks, int count);
 int  vs_workflow_accept(VSWorkflow *workflow);
+/* Call only on raw input at a trusted interactive ingress. Does not mutate state. */
+int  vs_workflow_matches_plan_consent(const VSContext *ctx, const char *text);
+/* Fixed labels for diagnostics only; never used to grant permission or dispatch. */
+const char *vs_workflow_shadow_route(const VSContext *ctx, const char *text);
 void vs_workflow_reject(VSWorkflow *workflow);
 int  vs_workflow_authorized(const VSWorkflow *workflow);
 int  vs_workflow_needs_action_approval(const VSWorkflow *workflow);
@@ -1389,7 +1394,7 @@ void vs_tui_compositor_scroll_page_down(VSTUICompositor *comp);
 void vs_tui_compositor_start_streaming(VSTUICompositor *comp);
 void vs_tui_compositor_append_stream(VSTUICompositor *comp, const char *data, size_t len);
 void vs_tui_compositor_end_streaming(VSTUICompositor *comp);
-int  vs_tui_compositor_read_input(VSTUICompositor *comp, char *out, size_t cap);
+int  vs_tui_compositor_read_input(VSTUICompositor *comp, char *out, size_t cap, int *submitted);
 int  vs_tui_supports_alt_screen(void);
 /* Mouse support */
 void vs_tui_compositor_enable_mouse(VSTUICompositor *comp);

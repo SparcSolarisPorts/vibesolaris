@@ -80,29 +80,64 @@ static int confirmation_intent(const char *s){
 static char *strip_marker(const char *s,const char *marker){const char *p;char *o;size_t a,b;if(!s)return dupstr("");p=strstr(s,marker);if(!p)return dupstr(s);a=(size_t)(p-s);b=strlen(p+strlen(marker));o=(char*)malloc(a+b+1);if(!o)return 0;memcpy(o,s,a);memcpy(o+a,p+strlen(marker),b+1);return o;}
 
 /* ---------- bounded autonomous-turn working memory ---------- */
-static void agent_history_drop_one(VSContext *c){int i;if(!c||c->agent_history_count<=0)return;if(c->agent_history[0].content)free(c->agent_history[0].content);if(c->agent_history_bytes>=c->agent_history[0].bytes)c->agent_history_bytes-=c->agent_history[0].bytes;else c->agent_history_bytes=0;for(i=1;i<c->agent_history_count;i++)c->agent_history[i-1]=c->agent_history[i];memset(&c->agent_history[c->agent_history_count-1],0,sizeof(c->agent_history[0]));c->agent_history_count--;}
-static void agent_history_drop_oldest(VSContext *c){if(c->agent_history_count>=2&&!strcmp(c->agent_history[0].role,"user")&&!strcmp(c->agent_history[1].role,"assistant")){agent_history_drop_one(c);agent_history_drop_one(c);}else agent_history_drop_one(c);}
-static void agent_history_clear(VSContext *c){int i;if(!c)return;for(i=0;i<c->agent_history_count;i++)if(c->agent_history[i].content)free(c->agent_history[i].content);memset(c->agent_history,0,sizeof(c->agent_history));c->agent_history_count=0;c->agent_history_bytes=0;}
-static void agent_history_add(VSContext *c,const char *role,const char *content){char *q;size_t n;if(!c||!content)return;q=vs_compact_text_limit(content,VS_AGENT_HISTORY_MESSAGE_MAX,"older autonomous-turn message compacted");if(!q)return;n=strlen(q);while(c->agent_history_count>=VS_MAX_AGENT_HISTORY||(c->agent_history_count>0&&c->agent_history_bytes+n>VS_AGENT_HISTORY_BUDGET))agent_history_drop_oldest(c);strncpy(c->agent_history[c->agent_history_count].role,role?role:"user",sizeof(c->agent_history[c->agent_history_count].role)-1);c->agent_history[c->agent_history_count].content=q;c->agent_history[c->agent_history_count].bytes=n;c->agent_history_bytes+=n;c->agent_history_count++;}
+/* Slot zero is the unabridged user request; remaining slots are complete
+   assistant action / user evidence pairs. Never evict half of a batch. */
+static void agent_history_drop_pair(VSContext *c){
+    int i;
+    if(c->agent_history_count<3)return;
+    for(i=1;i<=2;i++){c->agent_history_bytes-=c->agent_history[i].bytes;free(c->agent_history[i].content);}
+    c->agent_history_count-=2;
+    memmove(c->agent_history+1,c->agent_history+3,(size_t)(c->agent_history_count-1)*sizeof(c->agent_history[0]));
+    memset(c->agent_history+c->agent_history_count,0,2*sizeof(c->agent_history[0]));
+}
+static void agent_history_clear(VSContext *c){int i;if(!c)return;for(i=0;i<c->agent_history_count;i++)free(c->agent_history[i].content);memset(c->agent_history,0,sizeof(c->agent_history));c->agent_history_count=0;c->agent_history_bytes=0;}
+static void agent_history_push(VSContext *c,const char *role,char *text){
+    VSHistoryMessage *m=&c->agent_history[c->agent_history_count++];
+    strcpy(m->role,role);m->content=text;m->bytes=strlen(text);c->agent_history_bytes+=m->bytes;
+}
+static void agent_history_root(VSContext *c,const char *request){
+    char *text=dupstr(request);if(text)agent_history_push(c,"user",text);
+}
+static void agent_history_age(VSContext *c,int i){
+    VSHistoryMessage *m=&c->agent_history[i];char *text;size_t n;
+    if(m->bytes<=4096)return;
+    text=vs_compact_text_limit(m->content,4096,"older tool evidence excerpt; revisit its paired action for source details");
+    if(!text)return;
+    n=strlen(text);c->agent_history_bytes-=m->bytes-n;free(m->content);m->content=text;m->bytes=n;
+}
+static int agent_history_pair(VSContext *c,const char *action,const char *result){
+    int i;char *a,*r;
+    if(!c->agent_history_count)return 0;
+    a=vs_compact_text_limit(action,VS_AGENT_HISTORY_MESSAGE_MAX,"dispatched action excerpt");
+    r=vs_compact_text_limit(result,VS_AGENT_HISTORY_MESSAGE_MAX,"latest tool evidence excerpt");
+    if(!a||!r){free(a);free(r);return 0;}
+    if(c->agent_history_count>1)agent_history_age(c,c->agent_history_count-1);
+    while(c->agent_history_count+2>VS_MAX_AGENT_HISTORY)agent_history_drop_pair(c);
+    agent_history_push(c,"assistant",a);agent_history_push(c,"user",r);
+    for(i=2;i<c->agent_history_count-2&&c->agent_history_bytes>VS_AGENT_HISTORY_BUDGET;i+=2)agent_history_age(c,i);
+    while(c->agent_history_count>3&&c->agent_history_bytes>VS_AGENT_HISTORY_BUDGET)agent_history_drop_pair(c);
+    return 1;
+}
 static void agent_checkpoint_clear(VSContext *c){if(!c)return;if(c->agent_checkpoint)free(c->agent_checkpoint);c->agent_checkpoint=0;c->agent_checkpoint_bytes=0;}
 static void agent_context_clear(VSContext *c){if(!c)return;agent_history_clear(c);agent_checkpoint_clear(c);c->attachment_send_from=0;}
 static void append_snprintf(char *o,size_t cap,size_t *n,const char *fmt,...);
 
-static char *build_task_anchor(VSContext *c,const char *original){char *base,*out;size_t cap,n;int i;size_t user_limit=(c&&c->attachment_count>0)?(12U*1024U):VS_ACTIVE_TASK_MAX;base=vs_compact_text_limit(original,user_limit,"active task anchor compacted");if(!base)return 0;if(!c||c->attachment_count<=0)return base;cap=strlen(base)+512+(size_t)c->attachment_count*320U;out=(char*)malloc(cap);if(!out){free(base);return 0;}n=(size_t)snprintf(out,cap,"%s\n\nATTACHMENT_MANIFEST (content is sent on the first model round only; use VS_TOOL read/image to revisit a local attachment):\n",base);free(base);for(i=0;i<c->attachment_count&&n<cap-64;i++)append_snprintf(out,cap,&n,"- %.260s%s\n",c->attachments[i].path,c->attachments[i].is_image?" [image]":"");return out;}
+static char *build_task_anchor(VSContext *c,const char *original){char *base,*out;size_t cap,n;int i;base=c->agent_history_count?dupstr("See the original user request in this turn’s working history."):vs_compact_text_limit(original,VS_ACTIVE_TASK_MAX,"active task anchor compacted");if(!base)return 0;if(!c||c->attachment_count<=0)return base;cap=strlen(base)+512+(size_t)c->attachment_count*320U;out=(char*)malloc(cap);if(!out){free(base);return 0;}n=(size_t)snprintf(out,cap,"%s\n\nATTACHMENT_MANIFEST (content is sent once after a successful provider response; use VS_TOOL read/image to revisit a local attachment):\n",base);free(base);for(i=0;i<c->attachment_count&&n<cap-64;i++)append_snprintf(out,cap,&n,"- %.260s%s\n",c->attachments[i].path,c->attachments[i].is_image?" [image]":"");return out;}
 
 static int compact_interval(void){const char *e=getenv("VIBESOLARIS_AGENT_COMPACT_ROUNDS");char *ep=0;long v;if(!e||!*e)return VS_AGENT_COMPACT_ROUNDS;v=strtol(e,&ep,10);if(!ep||*ep)return VS_AGENT_COMPACT_ROUNDS;if(v==0)return 0;if(v<4)v=4;if(v>64)v=64;return (int)v;}
 
 static void append_snprintf(char *o,size_t cap,size_t *n,const char *fmt,...){va_list ap;int w;if(!o||!n||*n>=cap)return;va_start(ap,fmt);w=vsnprintf(o+*n,cap-*n,fmt,ap);va_end(ap);if(w<0)return;if((size_t)w>=cap-*n)*n=cap-1;else *n+=(size_t)w;}
-/* Mechanical fallback when the provider-produced compaction summary is
-   unusable.  Quote only the TAIL of the previous checkpoint and only the LAST
-   couple of history messages: the freshest state lives at the end, and
-   quoting full prior checkpoints verbatim made each generation of fallback
-   nest the previous one (the working state snowballed across compactions,
-   resending the same task text and tool results many times per turn). */
-static char *fallback_checkpoint(VSContext *c,const char *task){size_t cap=VS_AGENT_CHECKPOINT_MAX*2+1024,n=0;char *o,*q;int i,start;o=(char*)malloc(cap);if(!o)return 0;o[0]=0;append_snprintf(o,cap,&n,"ACTIVE TASK:\n%s\n\nWORKING STATE (mechanically compacted):\n",task?task:"");if(c->agent_checkpoint&&*c->agent_checkpoint&&n<cap){const char *tail=c->agent_checkpoint;size_t tl=strlen(tail),keep=VS_AGENT_CHECKPOINT_MAX/4;if(tl>keep)tail+=tl-keep;q=vs_compact_text_limit(tail,VS_AGENT_CHECKPOINT_MAX/4,"earlier state tail compacted");if(q){append_snprintf(o,cap,&n,"Earlier state (most recent part):\n%s\n",q);free(q);}}
-    start=c->agent_history_count>2?c->agent_history_count-2:0;
-    for(i=start;i<c->agent_history_count&&n<cap-128;i++){q=vs_compact_text_limit(c->agent_history[i].content,1536,"message excerpt");if(q){append_snprintf(o,cap,&n,"\n%s: %s\n",c->agent_history[i].role,q);free(q);}}
-    q=vs_compact_text_limit(o,VS_AGENT_CHECKPOINT_MAX,"autonomous working-state checkpoint");free(o);return q;
+static char *agent_chat(VSContext *c,const char *prompt,const char *kind){
+    unsigned long receipts=c->conversation_usage_responses,input=c->conversation_input_tokens,
+        output=c->conversation_output_tokens,cached=c->conversation_cached_tokens,written=c->conversation_cache_write_tokens;
+    char msg[256],*answer;
+    c->provider_context_overflow=c->provider_stream_interrupted=0;
+    answer=vs_chat(c,prompt);
+    if(receipts==c->conversation_usage_responses)snprintf(msg,sizeof(msg),"%s: usage unavailable",kind);
+    else snprintf(msg,sizeof(msg),"%s: %lu receipt(s), input=%lu output=%lu cache_read=%lu cache_write=%lu",kind,
+        c->conversation_usage_responses-receipts,c->conversation_input_tokens-input,c->conversation_output_tokens-output,
+        c->conversation_cached_tokens-cached,c->conversation_cache_write_tokens-written);
+    vs_trace(c,"model-usage",msg);return answer;
 }
 
 static int bad_checkpoint(const char *s){if(!s||!*s)return 1;if(strstr(s,"[[VS_TOOL")||strstr(s,"[[VS_MCP")||strstr(s,"[[VS_FINAL")||strstr(s,"[[VS_NEED_USER"))return 1;if(!strncmp(s,"HTTP request failed",19)||!strncmp(s,"provider error",14)||!strncmp(s,"No API",6)||!strncmp(s,"The provider returned an empty response",39))return 1;
@@ -154,15 +189,16 @@ int vs_provider_error_class(const char *ans){
 
 static void append_plan_state(VSContext *c,char **pstr);
 static void agent_compact_impl(VSContext *c,const char *task,int completed_rounds,int force){
-    char *p,*summary,*bounded,*fallback;size_t n;int interval=compact_interval(),saved_attachment_from;VSHTTPChunkCallback saved_stream;void *saved_stream_data;char trace[256];
+    char *p,*summary,*bounded;size_t n;int interval=compact_interval(),saved_attachment_from;VSHTTPChunkCallback saved_stream;void *saved_stream_data;char trace[256];
     if(!c||c->agent_history_count<=0)return;
+    if(!force&&c->agent_history_count<=3)return;
     if(!force){
         if(interval==0)return;
         if((completed_rounds%interval)!=0&&c->agent_history_bytes<(VS_AGENT_HISTORY_BUDGET*3)/4)return;
     }
     n=strlen(task?task:"")+(c->agent_checkpoint?strlen(c->agent_checkpoint):0)+1200;p=(char*)malloc(n);if(!p)return;
     snprintf(p,n,
-        "INTERNAL_CONTEXT_COMPACTION. Return ONLY a dense working-state summary for another coding-agent round. Do not call tools, do not answer the user, and do not emit VS_* markers. Preserve: objective/constraints; host OS/toolchain facts; files inspected or changed; exact important errors; commands/tests and outcomes; design decisions; what has already been tried; unresolved issues; and the next concrete steps. Drop repeated protocol instructions, filler, duplicate logs, superseded plans, and unimportant raw output. Do NOT quote the previous checkpoint or any prompt scaffold (ACTIVE_TASK/COMPACTED_WORKING_STATE/PROTOCOL ERROR) verbatim — distill it into plain facts, or the state snowballs bigger every compaction.\n\nACTIVE_TASK:\n%s\n\nPREVIOUS_CHECKPOINT:\n%s\n",
+        "INTERNAL_CONTEXT_COMPACTION. Return ONLY a dense working-state summary for another coding-agent round. Do not call tools, do not answer the user, and do not emit VS_* markers. Preserve: objective/constraints; host OS/toolchain facts; files inspected or changed; exact important errors; commands/tests and outcomes; design decisions; what has already been tried; unresolved issues; and the next concrete steps. Drop protocol instructions, filler, duplicate logs, and plan status (supplied by the host, never by this checkpoint). Do NOT quote the previous checkpoint or any prompt scaffold (ACTIVE_TASK/COMPACTED_WORKING_STATE/PROTOCOL ERROR) verbatim — distill it into plain facts, or the state snowballs bigger every compaction.\n\nACTIVE_TASK:\n%s\n\nPREVIOUS_CHECKPOINT:\n%s\n",
         task?task:"",c->agent_checkpoint?c->agent_checkpoint:"(none)");
     vs_trace(c,"compact","compacting autonomous working context");
     /* Compaction is an internal provider round; never expose its token stream
@@ -186,14 +222,20 @@ static void agent_compact_impl(VSContext *c,const char *task,int completed_round
         sum[si]=0;
         vs_hooks_run_pre_compact(&c->hooks,sum);
     }
-    summary=vs_chat(c,p);
+    summary=agent_chat(c,p,"semantic-compaction");
     c->attachment_send_from=saved_attachment_from;
     c->stream_callback=saved_stream;c->stream_callback_data=saved_stream_data;
     free(p);
-    if(bad_checkpoint(summary)){if(summary)free(summary);fallback=fallback_checkpoint(c,task);summary=fallback;vs_trace(c,"compact","provider compaction was unusable; kept a bounded mechanical checkpoint instead");}
-    if(!summary)return;
+    if(vs_cancel_requested(c)){free(summary);return;}
+    if(c->provider_context_overflow||c->provider_stream_interrupted||bad_checkpoint(summary)){
+        free(summary);
+        while(c->agent_history_count>3)agent_history_drop_pair(c);
+        vs_trace(c,"compact","summary unavailable; preserved previous checkpoint and latest evidence");
+        return;
+    }
     bounded=vs_compact_text_limit(summary,VS_AGENT_CHECKPOINT_MAX,"semantic working-state checkpoint compacted");free(summary);if(!bounded)return;
-    agent_checkpoint_clear(c);c->agent_checkpoint=bounded;append_plan_state(c,&c->agent_checkpoint);c->agent_checkpoint_bytes=strlen(c->agent_checkpoint);agent_history_clear(c);c->checkpoint_fresh=1;
+    agent_checkpoint_clear(c);c->agent_checkpoint=bounded;c->agent_checkpoint_bytes=strlen(bounded);
+    while(c->agent_history_count>3)agent_history_drop_pair(c);
     snprintf(trace,sizeof(trace),"working context compacted after %d rounds to %lu bytes",completed_rounds,(unsigned long)c->agent_checkpoint_bytes);vs_trace(c,"compact",trace);
     }
 }
@@ -221,22 +263,10 @@ static char *continuation_prompt(const char *task,const char *result,int plannin
     size_t n=strlen(task?task:"")+strlen(result?result:"")+strlen(checkpoint?checkpoint:"")+strlen(lead)+512;char *o=(char*)malloc(n);if(!o)return 0;
     snprintf(o,n,"ACTIVE_TASK:\n%s\n\nCOMPACTED_WORKING_STATE:\n%s\n\n%s\n%s\n\nContinue efficiently from this state. Use one or more VS_TOOL/VS_MCP directives, VS_NEED_USER for a genuine blocker, or VS_FINAL only when complete. Do not redo completed inspection.\n",task?task:"",checkpoint?checkpoint:"(none)",lead,result?result:"(no result)");return o;
 }
-/* The checkpoint only changes when a compaction runs, yet continuation
-   prompts used to embed all of it (up to 24KB) into EVERY round of a turn —
-   the single biggest per-round token cost in long sessions.  While the
-   checkpoint is fresh (just compacted, or being seen for the first time this
-   turn) send it in full; afterwards send a short reference, since the model
-   already received the identical text earlier in the turn. */
-static const char *effective_checkpoint(VSContext *c,char *shortbuf,size_t cap){
-    if(!c||!c->agent_checkpoint||!*c->agent_checkpoint)return "(none)";
-    if(c->checkpoint_fresh)return c->agent_checkpoint;
-    snprintf(shortbuf,cap,"(unchanged since the start of this turn; head follows)\n%.*s%s",160,c->agent_checkpoint,strlen(c->agent_checkpoint)>160?"...":"");
-    return shortbuf;
-}
-static const char *take_effective_checkpoint(VSContext *c,char *shortbuf,size_t cap){
-    const char *cp=effective_checkpoint(c,shortbuf,cap);
-    c->checkpoint_fresh=0;
-    return cp;
+/* Each request is independently serialized; a reference to an earlier
+   transient prompt does not give the next model the checkpoint. */
+static const char *take_effective_checkpoint(VSContext *c){
+    return c->agent_checkpoint&&*c->agent_checkpoint?c->agent_checkpoint:"(none)";
 }
 /* No-marker recovery: the model keeps narrating without emitting any
    [[VS_TOOL]]/[[VS_MCP]]/[[VS_FINAL]] marker, so nothing executes and the
@@ -264,7 +294,7 @@ static char *plan_deepen_prompt(const char *task,const char *draft,int explore_r
 }
 static char *tool_channel_recovery_prompt(const char *task,const char *last_result,const char *claim,int actual_tool_seen,const char *checkpoint){
     size_t n=strlen(task?task:"")+strlen(last_result?last_result:"")+strlen(claim?claim:"")+strlen(checkpoint?checkpoint:"")+900;char *o=(char*)malloc(n);if(!o)return 0;
-    snprintf(o,n,"ACTIVE_TASK:\n%s\n\nCOMPACTED_WORKING_STATE:\n%s\n\nTOOL_CHANNEL_RECOVERY: the host independently verified that the command runner works. %s Do not ask the user to restore VS_TOOL or TOOL_RESULT.\nLAST_TOOL_RESULT:\n%s\n\nINCORRECT_PREVIOUS_CLAIM:\n%s\n\nContinue with an actual VS_TOOL/VS_MCP directive, or VS_FINAL only if the task is complete.\n",task?task:"",checkpoint?checkpoint:"(none)",actual_tool_seen?"A real tool request was already executed in this turn.":"The previous response did not actually issue a tool directive.",last_result?last_result:"(none)",claim?claim:"");return o;
+    snprintf(o,n,"ACTIVE_TASK:\n%s\n\nCOMPACTED_WORKING_STATE:\n%s\n\nTOOL_CHANNEL_RECOVERY: the host independently verified that the command runner works. %s Do not ask the user to restore VS_TOOL or TOOL_RESULT.\nLAST_TOOL_RESULT:\n%s\n\nINCORRECT_PREVIOUS_CLAIM:\n%s\n\nContinue with an actual VS_TOOL/VS_MCP directive, or VS_FINAL only if the task is complete.\n",task?task:"",checkpoint?checkpoint:"(none)",actual_tool_seen?"A real tool request was already executed in this turn.":"The previous response did not actually issue a tool directive.",last_result?last_result:actual_tool_seen?"See the latest evidence in the working history.":"(none)",claim?claim:"");return o;
 }
 
 /* ---------- native, OS-independent repository inspection tools ---------- */
@@ -317,17 +347,17 @@ static void append_plan_state(VSContext *c,char **pstr)
     if(!c||!pstr||!*pstr)return;
     w=&c->workflow;
     if(!w->task_count||!vs_workflow_authorized(w))return;
-    need=strlen(*pstr)+(size_t)w->task_count*160+256;
+    need=strlen(*pstr)+sizeof(w->title)+256+(size_t)w->task_count*(VS_TASK_TITLE_MAX+96);
     np=(char*)realloc(*pstr,need);
     if(!np)return;
     *pstr=np;
     off=strlen(np);
-    off+=(size_t)snprintf(np+off,need-off,"\nACCEPTED_PLAN \"%s\":\n",w->title);
+    append_snprintf(np,need,&off,"\nACCEPTED_PLAN \"%s\":\n",w->title);
     for(i=0;i<w->task_count;i++){
         const VSTaskRecord *t=&w->tasks[i];
-        off+=(size_t)snprintf(np+off,need-off,"  task_id=\"%d\" [%s] %s\n",t->id,task_status_label(t->status),t->title[0]?t->title:"(untitled)");
+        append_snprintf(np,need,&off,"  task_id=\"%d\" [%s, ready=%s] %s\n",t->id,task_status_label(t->status),vs_workflow_task_ready(w,t->id)?"yes":"no",t->title[0]?t->title:"(untitled)");
     }
-    if(w->current_task_id)snprintf(np+off,need-off,"CURRENT_TASK: task_id=%d\n",w->current_task_id);
+    if(w->current_task_id)append_snprintf(np,need,&off,"CURRENT_TASK: task_id=%d\n",w->current_task_id);
 }
 
 static char *native_read(VSContext *c,const char *d){char *p=attr(d,"path"),*raw,*start_s,*max_s,*out,*prefixed;long start=1,max_lines=1000,total=0,line=1,last;const char *r,*ls,*le;ABuffer b;if(!p)return dupstr("ERROR: read requires path=\"FILE\"");unesc(p);raw=vs_cached_read_file(c,p);if(!raw){free(p);return dupstr("ERROR: unable to read file");}start_s=attr(d,"start_line");max_s=attr(d,"max_lines");
@@ -799,6 +829,8 @@ static int directive_schema_valid(VSContext *c,const char *d,int is_mcp,char *wh
 }
 static int preflight_batch_ex(VSContext *c,const char *answer,int *count_out,char *why,size_t why_cap){
     const char *cur=answer,*scan=answer;int n=0,is_mcp,authorized=c&&vs_workflow_authorized(&c->workflow),staged_task=c?c->workflow.current_task_id:0;char *d;
+    VSWorkflow projected;
+    if(authorized)projected=c->workflow;
     if(why&&why_cap)why[0]=0;
     while((d=next_directive(&cur,&is_mcp))!=NULL){
         n++;
@@ -806,12 +838,14 @@ static int preflight_batch_ex(VSContext *c,const char *answer,int *count_out,cha
         if(!directive_known(d,is_mcp)){if(!is_mcp&&!strncmp(d,"[[VS_TOOL ",10)){char badop[32];const char *bp=d+10;size_t bi=0;while(bp[bi]&&bi<sizeof(badop)-1&&!isspace((unsigned char)bp[bi])){badop[bi]=bp[bi];bi++;}badop[bi]=0;schema_why(why,why_cap,"directive %d: unknown operation \"%s\"",n,badop);}else schema_why(why,why_cap,"directive %d: malformed directive prefix",n);free(d);return -1;}
         {char swhy[256];int schema=directive_schema_valid(c,d,is_mcp,swhy,sizeof(swhy));if(schema<0||(!is_mcp&&schema!=1)){schema_why(why,why_cap,"directive %d: %s",n,swhy[0]?swhy:"invalid directive schema");free(d);return -1;}if(is_mcp){char *args=attr(d,"args");int call_ok=0;if(args)unesc(args);call_ok=valid_json_object(args)&&c&&schema<c->mcp_tool_count;free(args);if(!call_ok){schema_why(why,why_cap,"directive %d: MCP args is not a valid JSON object or the tool is not in the catalogue",n);free(d);return -1;}}}
         if(!authorized&&!directive_read_only(d,is_mcp)){schema_why(why,why_cap,"directive %d (%.*s): side-effecting tool requires an accepted plan first",n,40,d);free(d);return -2;}
-        if(authorized){char *id_s=attr(d,"task_id"),*ep=NULL;long id=0;int valid=0,k;
+        if(authorized){char *id_s=attr(d,"task_id"),*ep=NULL;long id=0;int valid=0,k,completes=!is_mcp&&!strncmp(d+10,"plan_task_complete ",19);
             if(!id_s){schema_why(why,why_cap,"directive %d: every action must name a task_id from the accepted plan",n);free(d);return -6;}
             id=strtol(id_s,&ep,10);if(ep==id_s||*ep||id<=0||id>2147483647L){schema_why(why,why_cap,"directive %d: task_id \"%s\" is not a positive integer",n,id_s);free(id_s);free(d);return -6;}
-            if(!vs_workflow_task_ready(&c->workflow,(int)id) && strncmp(d+10,"plan_task_complete ",strlen("plan_task_complete "))){schema_why(why,why_cap,"directive %d: task_id %ld is blocked, complete, or not ready in the accepted plan",n,id);free(id_s);free(d);return -7;}
+            if(!vs_workflow_task_ready(&projected,(int)id) && !completes){schema_why(why,why_cap,"directive %d: task_id %ld is blocked, complete, or not ready in the accepted plan",n,id);free(id_s);free(d);return -7;}
             for(k=0;k<c->workflow.task_count;k++)if(c->workflow.tasks[k].id==(int)id){valid=1;break;}
             if(valid)staged_task=(int)id;
+            /* Project ordered completions without mutating the accepted plan. */
+            if(completes&&vs_workflow_set_task_status(&projected,(int)id,VS_TASK_COMPLETED,NULL)!=0){schema_why(why,why_cap,"directive %d: task_id %ld is not part of the accepted plan",n,id);free(id_s);free(d);return -7;}
             free(id_s);
         }
         if(is_mcp){char *server=attr(d,"server"),*tool=attr(d,"tool");int found=0,i;
@@ -1076,49 +1110,9 @@ static char *execute_batch(VSContext *c,const char *answer,int *command_runner_c
 
     if(ab_init(&b,VS_AGENT_TOOL_RESULT_MAX)!=0)return 0;
     ab_addf(&b,"BATCH_TOOL_RESULT: %d directive(s) executed in order\n",total);
-    while(i<total&&(d=next_directive(&cur,&is_mcp))!=0){i++;ab_addf(&b,"\n--- directive %d: %.220s ---\n",i,d);if(is_mcp){server=attr(d,"server");name=attr(d,"tool");args=attr(d,"args");if(args)unesc(args);r=(server&&name)?vs_mcp_call(c,server,name,args&&*args?args:"{}"):dupstr("ERROR: malformed VS_MCP directive");free(server);free(name);free(args);}else r=execute_tool(c,d,command_runner_confirmed);if(r){char *q=vs_compact_text_limit(r,VS_AGENT_TOOL_RESULT_MAX/(size_t)(total?total:1),"batched tool result compacted");if(q){ab_add(&b,q);free(q);}free(r);}free(d);}
+    while(i<total&&(d=next_directive(&cur,&is_mcp))!=0){i++;ab_addf(&b,"\n--- directive %d: %.220s ---\n",i,d);if(vs_workflow_authorized(&c->workflow)&&(is_mcp||strncmp(d+10,"plan_task_complete ",19))&&!vs_workflow_task_ready(&c->workflow,(int)long_attr(d,"task_id",0,1,2147483647L)))r=dupstr("ERROR: accepted task is no longer ready; action was not dispatched");else if(is_mcp){server=attr(d,"server");name=attr(d,"tool");args=attr(d,"args");if(args)unesc(args);r=(server&&name)?vs_mcp_call(c,server,name,args&&*args?args:"{}"):dupstr("ERROR: malformed VS_MCP directive");free(server);free(name);free(args);}else r=execute_tool(c,d,command_runner_confirmed);if(r){char *q=vs_compact_text_limit(r,VS_AGENT_TOOL_RESULT_MAX/(size_t)(total?total:1),"batched tool result compacted");if(q){ab_add(&b,q);free(q);}free(r);}free(d);}
     if(original_total>VS_MAX_BATCH_TOOLS)ab_addf(&b,"\n...[only the first %d directives were executed; issue remaining dependent work next round]...\n",VS_MAX_BATCH_TOOLS);
     return ab_finish(&b);}
-/* Extract only the [[VS_TOOL plan_task_complete ...]] directives from a
-   batch, preserving line structure.  Used for split-phase execution when a
-   batch completes a plan task and immediately continues with the task that
-   completion unblocks: the readiness gate would otherwise reject the whole
-   batch atomically and send the model into a rejection spiral. */
-static char *extract_task_completions(const char *answer)
-{
-    ABuffer b;const char *p=answer;
-    if(!answer||!*answer)return NULL;
-    if(ab_init(&b,512)!=0)return NULL;
-    while(*p){
-        const char *e=strchr(p,'\n');size_t n=e?(size_t)(e-p):strlen(p);
-        if(n&&line_has(p,n,"[[VS_TOOL plan_task_complete "))ab_addn(&b,p,n);
-        if(!e)break;
-        ab_add(&b,"\n");p=e+1;
-    }
-    if(b.truncated||!b.n||!strstr(b.p,"[[VS_TOOL ")){free(b.p);return NULL;}
-    return b.p;
-}
-
-/* Run plan_task_complete directives found in a -7-gated batch first, then
-   re-validate the batch.  Returns the new gate (or the original when no
-   completion could run). */
-static int split_phase_completions(VSContext *c,char *ans,int *batch_count,char *why,size_t why_cap,int *runner_confirmed)
-{
-    char *comps,*cres,cwhy[768];int ccount=0,cgate,gate;
-    if(!c||!ans)return -7;
-    comps=extract_task_completions(ans);
-    if(!comps)return -7;
-    cgate=preflight_batch_ex(c,comps,&ccount,cwhy,sizeof cwhy);
-    if(cgate!=0||ccount<=0){free(comps);return -7;}
-    vs_trace(c,"batch-split","batch completes a plan task and continues with the newly unblocked task; running completions first, then re-validating");
-    cres=execute_batch(c,comps,runner_confirmed);
-    if(cres){char *bounded=vs_compact_text_limit(cres,VS_AGENT_TOOL_RESULT_MAX,"completion result compacted");vs_trace(c,"tool-output",bounded?bounded:cres);free(bounded);free(cres);}
-    free(comps);
-    gate=preflight_batch_ex(c,ans,batch_count,why,why_cap);
-    return gate;
-}
-
-
 /* Auto mode: a side-effecting batch arrived with no accepted plan (the model
    skipped the [[VS_PLAN]] proposal).  Deadlocking the user behind an approval
    that can never be granted helps nobody, so adopt a minimal implicit plan
@@ -1192,22 +1186,15 @@ static char *stamp_task_ids(VSContext *c,char *ans){
     return b.p;
 }
 char *vs_agent_turn(VSContext *c,const char *user){
-    char *prompt=dupstr(user),*ans=0,*original=dupstr(user),*task_anchor=0,*last_tool_result=0,*last_directives=0;int round,plan_continues=0,no_progress=0,tool_recoveries=0,malformed_recoveries=0,task_gate_recoveries=0,command_runner_confirmed=0,actual_tool_seen=0,execution_mode=0,cancelled=0,max_rounds=VS_MAX_TOOL_ROUNDS,explore_rounds=0,plan_deferrals=0,empty_completions=0,provider_failures=0;char step[512];
+    const char *request_kind="normal";
+    const char *retained_evidence="The latest tool evidence is retained in the preceding working history.";
+    int evidence_retained=0;
+    char *prompt=dupstr(user),*ans=0,*original=dupstr(user),*task_anchor=0,*last_tool_result=0,*dispatched[256]={0};int dispatched_count=0,replay_refusals=0,round,plan_continues=0,no_progress=0,tool_recoveries=0,malformed_recoveries=0,task_gate_recoveries=0,command_runner_confirmed=0,actual_tool_seen=0,execution_mode=0,cancelled=0,max_rounds=VS_MAX_TOOL_ROUNDS,explore_rounds=0,plan_deferrals=0,empty_completions=0,provider_failures=0;char step[512];
     {const char *mr=getenv("VIBESOLARIS_MAX_AGENT_ROUNDS");if(mr&&*mr){char *ep=0;long v=strtol(mr,&ep,10);if(ep&&*ep==0&&v>=8&&v<=256)max_rounds=(int)v;}}
     if(!prompt||!original){free(prompt);free(original);return dupstr("out of memory");}
     /* Reload .vibesolaris/memory.md into the context and, once per session,
        restore a stored accepted plan so multi-session work survives restarts. */
     vs_project_state_refresh(c);
-    task_anchor=build_task_anchor(c,original);if(!task_anchor)task_anchor=dupstr(original);if(!task_anchor){free(prompt);free(original);return dupstr("out of memory");}
-    /* When a plan has been accepted, remind the model which tasks exist and
-       which of them are currently unblocked, so directives reference real
-       task_ids instead of hallucinated ones. */
-    if(vs_workflow_authorized(&c->workflow)&&c->workflow.task_count>0){size_t z=strlen(prompt)+256+(size_t)c->workflow.task_count*(VS_TASK_TITLE_MAX+96);char *np=(char*)malloc(z);size_t n=0;int i;
-        if(!np){free(prompt);free(task_anchor);free(original);return dupstr("out of memory");}
-        n=(size_t)snprintf(np,z,"ACCEPTED PLAN: %s\n",c->workflow.title);
-        for(i=0;i<c->workflow.task_count;i++){VSTaskRecord *t=&c->workflow.tasks[i];int ready=vs_workflow_task_ready(&c->workflow,t->id);n+=(size_t)snprintf(np+n,z-n,"task_id=%d title=\"%s\" status=%d ready=%s\n",t->id,t->title,(int)t->status,ready?"yes":"no");}
-        snprintf(np+n,z-n,"\n%s",prompt);
-        free(prompt);prompt=np;}
     /* Carry the compacted working state across turns of the same session so
        long tasks do not silently restart from zero.  The block is bounded by
        VS_AGENT_CHECKPOINT_MAX and clearly labelled as possibly stale. */
@@ -1225,31 +1212,51 @@ char *vs_agent_turn(VSContext *c,const char *user){
         if(!np){free(prompt);free(task_anchor);free(original);return dupstr("out of memory");}
         snprintf(np,z,"%s\n\n%s",plan_guide,prompt);
         free(prompt);prompt=np;}
+    const char *shadow_route=vs_workflow_shadow_route(c,original);
     if(c->pending_question){c->pending_question=0;c->question_option_count=0;c->question[0]=0;memset(c->question_options,0,sizeof(c->question_options));}
     /* One-shot reminder after a stall (narration-only rounds, or the
        malformed-directive recovery budget spent): the previous turn stopped
        without executing anything, so this turn must open with concrete,
        well-formed tool calls rather than more announcements. */
     if(c->agent_stalled_on_narration||c->agent_stalled_on_malformed){static const char stall_guide[]=
-        "RESUME DISCIPLINE: the previous turn stopped without completing work — responses contained narration only, malformed directives, or side-effecting tools were withheld for lack of an accepted plan, so nothing executed. Do NOT announce what you will do. If no plan is currently accepted, first emit [[VS_PLAN title=\"...\" tasks=\"id|title;id|title\"]] to propose one. Then open this turn with the concrete directive(s) for the pending work, e.g. [[VS_TOOL read path=\"<file>\" start_line=\"1\" max_lines=\"200\"]] or [[VS_TOOL run task_id=\"<id>\" cmd=\"<command>\"]]; every attribute must be name=\"value\", each side-effecting directive names task_id=\"<id>\" from the accepted plan, and you keep issuing directives until the task is done or you emit [[VS_FINAL]].";
+        "RESUME DISCIPLINE: the previous turn stopped without completing work — responses contained narration only, malformed directives, or side-effecting tools were withheld for lack of an accepted plan. Do NOT announce what you will do. If no plan is currently accepted, first emit [[VS_PLAN title=\"...\" tasks=\"id|title;id|title\"]] to propose one. Then open this turn with the concrete directive(s) for the pending work, e.g. [[VS_TOOL read path=\"<file>\" start_line=\"1\" max_lines=\"200\"]] or [[VS_TOOL run task_id=\"<id>\" cmd=\"<command>\"]]; every attribute must be name=\"value\", each side-effecting directive names task_id=\"<id>\" from the accepted plan, and you keep issuing directives until the task is done or you emit [[VS_FINAL]].";
         size_t z=strlen(prompt)+sizeof(stall_guide)+8;char *np=(char*)malloc(z);
         c->agent_stalled_on_narration=0;c->agent_stalled_on_malformed=0;
         if(!np){free(prompt);free(task_anchor);free(original);return dupstr("out of memory");}
         snprintf(np,z,"%s\n\n%s",stall_guide,prompt);
-        vs_trace(c,"resume","previous turn stalled without executing directives; prepending directive-first reminder");
+        vs_trace(c,"resume","previous turn stalled; prepending directive-first reminder");
         free(prompt);prompt=np;}
-    /* Per-turn working history is reset, but the compacted checkpoint is
-       deliberately retained (see above). */
+    /* The first request uses its prompt; retain the root for continuations. */
     agent_history_clear(c);c->attachment_send_from=0;c->subagent_serial=0;if(c->subagent_depth==0&&!c->subagent_parent){c->subagent_record_count=0;memset(c->subagents,0,sizeof(c->subagents));}execution_mode=execution_intent(original);vs_trace_clear(c);vs_trace(c,"agent","starting agent turn");
+    vs_trace(c,"route-shadow",shadow_route);
     if(vs_cancel_requested(c)){cancelled=1;vs_trace(c,"cancel","agent turn stopped by user before work began");}
     if(!cancelled&&vs_workflow_authorized(&c->workflow)&&c->mcp_server_count>0){int n=vs_mcp_refresh_all(c,0);if(vs_cancel_requested(c)){cancelled=1;vs_trace(c,"cancel","agent turn stopped while preparing MCP tools");}else{snprintf(step,sizeof(step),"MCP catalogue ready: %d tool(s)",n<0?0:n);vs_trace(c,"mcp",step);}}
     for(round=0;!cancelled&&round<max_rounds;round++){
-        char *tool,*mcp,*result=0,*next;char ecp[256];
+        char *tool,*mcp,*result=0,*next;
         if(vs_cancel_requested(c)){cancelled=1;vs_trace(c,"cancel","agent turn stopped by user");break;}
         if(round>0&&(round%VS_LONG_TASK_CHECKPOINT)==0){snprintf(step,sizeof(step),"long-task checkpoint: %d rounds completed; working context=%lu bytes, checkpoint=%lu bytes",round,(unsigned long)c->agent_history_bytes,(unsigned long)c->agent_checkpoint_bytes);vs_trace(c,"checkpoint",step);}
         snprintf(step,sizeof(step),"model round %d",round+1);vs_trace(c,"model",step);vs_trace(c,"model-input",prompt);vs_trace(c,"model-wait","requesting provider response");
         if(c->hooks.hook_count){size_t hz=strlen(prompt)+65536;char *mod=(char*)malloc(hz);if(mod){vs_hooks_run_prompt(&c->hooks,prompt,mod,hz);if(*mod){free(prompt);prompt=mod;}else free(mod);}}
-        free(ans);ans=vs_chat(c,prompt);c->attachment_send_from=c->attachment_count;
+        {
+            char *request=dupstr(prompt);
+            if(!request)break;
+            append_plan_state(c,&request);
+            int retries=0;
+            free(ans);ans=agent_chat(c,request,provider_failures?"transport-retry":request_kind);
+            request_kind="normal";
+            /* Retry only the provider call. Keep the root, latest action/evidence,
+               attachment cursor and live workflow snapshot unchanged. */
+            while(c->provider_context_overflow&&!vs_cancel_requested(c)&&retries<2&&c->agent_history_count>3){
+                size_t before=c->agent_history_bytes;
+                agent_history_drop_pair(c);
+                if(c->agent_history_bytes>=before)break;
+                free(ans);ans=agent_chat(c,request,"context-retry");retries++;
+            }
+            free(request);
+        }
+        if(vs_cancel_requested(c)){cancelled=1;free(ans);ans=dupstr("Stopped by user.");break;}
+        if(c->provider_stream_interrupted)break;
+        if(c->provider_context_overflow){vs_trace(c,"context-overflow-limit","no further bounded history reduction available for this request");break;}
         /* Provider transport/API failures are not model narration: surface
            them in the trace, retry with backoff (gateways such as DeepSeek
            answer 400 transiently - live transcripts show an identical
@@ -1270,7 +1277,7 @@ char *vs_agent_turn(VSContext *c,const char *user){
                     :"";
                 vs_trace(c,"provider-error-limit","provider kept rejecting the request; stopping the turn instead of burning the no-marker recovery budget");
                 snprintf(report,sizeof(report),
-                    "The provider rejected the request %d times in a row (%s), so this turn stopped without executing anything. Gateway rejections are often transient: simply re-issue the request first. If the same error persists across several turns, the conversation context may carry content the gateway refuses (for example truncated multi-byte text); then /compact, /rewind, or /new will clear it.%s",
+                    "The provider rejected the request %d times in a row (%s), so the turn could not continue. Gateway rejections are often transient: simply re-issue the request first. If the same error persists across several turns, the conversation context may carry content the gateway refuses (for example truncated multi-byte text); then /compact, /rewind, or /new will clear it.%s",
                     VS_MAX_PROVIDER_FAILURE_RETRIES,ans,balance_hint);
                 free(ans);ans=dupstr(report);
                 if(!ans){vs_trace(c,"memory-error","could not allocate provider-error failure report");break;}
@@ -1291,10 +1298,16 @@ char *vs_agent_turn(VSContext *c,const char *user){
             continue;
         }
         provider_failures=0;
+        if(ans&&*ans&&strncmp(ans,"The provider returned an empty response",39))c->attachment_send_from=c->attachment_count;
+        if(!task_anchor){
+            if(!c->agent_history_count)agent_history_root(c,original);
+            task_anchor=build_task_anchor(c,original);
+            if(!task_anchor){free(ans);ans=dupstr("out of memory");break;}
+        }
         if(ans&&*ans){char *nar=narration_extract(ans);if(nar){vs_trace(c,"narration",nar);free(nar);}}
         if(!ans){
-            free(prompt);free(task_anchor);free(last_tool_result);free(last_directives);agent_context_clear(c);
-            free(original);return dupstr("provider error");
+            ans=dupstr("Provider request failed without a response.");
+            break;
         }
         if(vs_cancel_requested(c)){cancelled=1;free(ans);ans=dupstr("Stopped by user.");vs_trace(c,"cancel","agent turn stopped while waiting for the provider");break;}vs_trace(c,"model-output",ans);vs_trace(c,"model-result","model response received");
         {
@@ -1336,8 +1349,8 @@ char *vs_agent_turn(VSContext *c,const char *user){
                                 plan_deferrals++;
                                 snprintf(step,sizeof(step),"plan deferred for deeper verification (%d read-only round(s) so far, deferral %d/%d)",explore_rounds,plan_deferrals,VS_MAX_PLAN_DEFERRALS);
                                 vs_trace(c,"plan-deferred",step);
-                                agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);
-                                next=plan_deepen_prompt(task_anchor,ans,explore_rounds,plan_deferrals,VS_MAX_PLAN_DEFERRALS,take_effective_checkpoint(c,ecp,sizeof ecp));
+
+                                next=plan_deepen_prompt(task_anchor,ans,explore_rounds,plan_deferrals,VS_MAX_PLAN_DEFERRALS,take_effective_checkpoint(c));
                                 if(clean){free(ans);ans=clean;clean=NULL;}
                                 free(prompt);prompt=next;
                                 if(!prompt){vs_trace(c,"memory-error","could not allocate plan verification prompt");break;}
@@ -1345,8 +1358,8 @@ char *vs_agent_turn(VSContext *c,const char *user){
                             }
                             if(vs_workflow_accept(&c->workflow)==0){
                                 vs_trace(c,"plan-auto-accepted","plan accepted automatically in Auto mode");
-                                agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);agent_compact(c,task_anchor,round+1);
-                                next=continuation_prompt(task_anchor,0,1,take_effective_checkpoint(c,ecp,sizeof ecp));
+                                agent_compact(c,task_anchor,round+1);
+                                next=continuation_prompt(task_anchor,0,1,take_effective_checkpoint(c));
                                 if(clean){free(ans);ans=clean;clean=NULL;}
                                 free(prompt);prompt=next;
                                 if(!prompt){vs_trace(c,"memory-error","could not allocate plan continuation prompt");break;}
@@ -1369,10 +1382,8 @@ char *vs_agent_turn(VSContext *c,const char *user){
         }
         tool=strstr(ans,"[[VS_TOOL ");mcp=strstr(ans,"[[VS_MCP ");
         if(tool||mcp){int batch_count=0;char why_detail[768];int gate=preflight_batch_ex(c,ans,&batch_count,why_detail,sizeof(why_detail));
-            if(gate==-8){vs_trace(c,"directive-rejected","directive marker was truncated before its closing delimiter; asking the model to re-emit it");if(why_detail[0])vs_trace(c,"directive-detail",why_detail);agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);{char tfix[1024];snprintf(tfix,sizeof(tfix),"ERROR: the previous response contained a VS_TOOL/VS_MCP directive that was truncated before its closing ]]. Nothing was executed.%s%s Re-emit the intended directive(s) in full.",why_detail[0]?" Details: ":"",why_detail);next=continuation_prompt(task_anchor,tfix,1,take_effective_checkpoint(c,ecp,sizeof ecp));}free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate truncation recovery prompt");break;}continue;}
-            if(gate==-7){int split=split_phase_completions(c,ans,&batch_count,why_detail,sizeof why_detail,&command_runner_confirmed);if(split!=-7){vs_trace(c,"batch-split","readiness gate cleared after running plan_task_complete first; continuing with the full batch");gate=split;}}
             if(gate==-6){char *repaired=repair_batch_task_ids(c,ans);if(repaired){vs_trace(c,"directive-repaired","batch omitted task_id but the intent was unambiguous; task_id stamped and the batch accepted");free(ans);ans=repaired;tool=strstr(ans,"[[VS_TOOL ");mcp=strstr(ans,"[[VS_MCP ");gate=preflight_batch_ex(c,ans,&batch_count,why_detail,sizeof(why_detail));}}
-            if(gate<0&&gate!=-2){const char *why=gate==-4?"Manual mode approves one action at a time; request a single directive.":(gate==-3?"The requested MCP tool is not in the discovered tool catalogue.":(gate==-5?"This manual approval does not match the pending action; request approval again.":(gate==-7?"The requested task is blocked, complete, or not ready in the accepted plan.":(gate==-6?"Every action must name an accepted task_id from the reviewed plan.":"The directive batch was malformed and was rejected before any action ran."))));
+            if(gate<0&&gate!=-2){const char *why=gate==-4?"Manual mode approves one action at a time; request a single directive.":(gate==-3?"The requested MCP tool is not in the discovered tool catalogue.":(gate==-5?"This manual approval does not match the pending action; request approval again.":(gate==-7?"The requested task is blocked, complete, or not ready in the accepted plan.":gate==-8?"The directive was truncated before its closing delimiter.":(gate==-6?"Every action must name an accepted task_id from the reviewed plan.":"The directive batch was malformed and was rejected before any action ran."))));
                 char detail[1024];detail[0]=0;
                 if(why_detail[0])snprintf(detail,sizeof(detail)," Details: %s",why_detail);else if(gate==-1)snprintf(detail,sizeof(detail)," Details: no directive in the batch passed validation.");
                 /* A malformed batch (-1) is usually a recoverable model slip
@@ -1382,20 +1393,20 @@ char *vs_agent_turn(VSContext *c,const char *user){
                    valid task_id instead of ending the turn with a raw gate
                    error.  Cap retries so a provider that keeps producing
                    garbage still ends the turn. */
-                {int *used=(gate==-1)?&malformed_recoveries:&task_gate_recoveries;int budget=(gate==-1)?VS_MAX_MALFORMED_RECOVERIES:VS_MAX_TASK_GATE_RECOVERIES;
-                if((gate==-1||gate==-6||gate==-7)&&*used<budget){
+                {int *used=(gate==-1||gate==-8)?&malformed_recoveries:&task_gate_recoveries;int budget=(gate==-1||gate==-8)?VS_MAX_MALFORMED_RECOVERIES:VS_MAX_TASK_GATE_RECOVERIES;
+                if((gate==-1||gate==-8||gate==-6||gate==-7)&&*used<budget){
                     char *fixmsg;
                     (*used)++;
                     if(c->workflow.mode==VS_MODE_MANUAL){c->workflow.action_approved=0;c->workflow.pending_request[0]=0;}
                     vs_trace(c,"directive-rejected",why);if(why_detail[0])vs_trace(c,"directive-detail",why_detail);
-                    if(gate==-1){
-                        static const char quoting[]=
-                            "\nATTRIBUTE QUOTING RULES (the usual cause of unterminated values): attribute values are delimited by double quotes. A literal double quote inside a value must be written as \\\" and a literal backslash as \\\\. Example: [[VS_TOOL run task_id=\"1\" cmd=\"echo \\\"hello world\\\"\"]] — or prefer single quotes inside shell commands: [[VS_TOOL run task_id=\"1\" cmd=\"echo 'hello world'\"]]. Newlines inside write content are written as \\n and are unescaped by the host. XML entities such as &quot; are NOT supported. For long or quote-heavy file content, base64-encode it: [[VS_TOOL run task_id=\"1\" cmd=\"printf %s 'BASE64' | base64 -d > FILE\"]].";
-                        fixmsg=(char*)malloc(strlen(why)+strlen(detail)+sizeof(quoting)+512);
-                        if(!fixmsg){free(ans);ans=dupstr(why);break;}
-                        snprintf(fixmsg,strlen(why)+strlen(detail)+sizeof(quoting)+512,
-                            "ERROR: %s%s Supported operations: read, list, search, glob, grep, graph, web_search, web_fetch, run, write, edit, multi_edit, image, notebook_read, notebook_edit, monitor, monitor_output, monitor_kill, subagent, todo, plan_task_complete, task_create, task_update, task_list, task_search, task_delete, checkpoint, lsp, permission, auto_mode, team_message, team_read, team_broadcast, code_review, plugin, init, skill, slash_command, tool_search, enter_worktree, exit_worktree, computer_use_screenshot, computer_use_click, computer_use_move, computer_use_type.%s Re-emit the directive(s) in full with every inner quote escaped.",
-                            why,detail,quoting);
+                    if(gate==-8){
+                        fixmsg=dupstr("The previous directive was truncated. Re-emit one shorter, complete directive with its closing delimiter; split long content into separate actions.");
+                        if(!fixmsg)break;
+                    }else if(gate==-1){
+                        char repair[1400];
+                        snprintf(repair,sizeof(repair),"Rejected: %.320s%.440s. Emit only the corrected action, preferably as a native tool call. For text directives use a supported operation and quoted attribute values; escape inner quotes and backslashes.",why,detail);
+                        fixmsg=dupstr(repair);
+                        if(!fixmsg)break;
                     }else{
                         char tasks[1024];size_t tp=0;int ti;
                         for(ti=0;ti<c->workflow.task_count&&tp<sizeof(tasks)-192;ti++){
@@ -1408,26 +1419,26 @@ char *vs_agent_turn(VSContext *c,const char *user){
                         if(!fixmsg){free(ans);ans=dupstr(why);break;}
                         snprintf(fixmsg,strlen(why)+strlen(detail)+strlen(tasks)+640,
                             "ERROR: %s%s\nAccepted plan tasks:\n%s%s Re-emit the directive(s) in full, each with task_id=\"<id>\" naming one of the accepted tasks above.",
-                            why,detail,tasks,gate==-7?"Only tasks whose dependencies are completed are ready.":"");
+                            why,detail,tasks,gate==-7?"Only tasks whose dependencies are completed are ready. Issue plan_task_complete alone for the prerequisite, then wait for its result before issuing dependent work.":"");
                     }
-                    agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);
-                    next=continuation_prompt(task_anchor,fixmsg,1,take_effective_checkpoint(c,ecp,sizeof ecp));
-                    free(fixmsg);free(ans);ans=NULL;free(prompt);prompt=next;
+
+                    next=continuation_prompt(task_anchor,fixmsg,1,take_effective_checkpoint(c));
+                    request_kind="repair";free(fixmsg);free(ans);ans=NULL;free(prompt);prompt=next;
                     if(!prompt){vs_trace(c,"memory-error","could not allocate malformed-batch recovery prompt");break;}
                     continue;
                 }
                 }
                 if(c->workflow.mode==VS_MODE_MANUAL){c->workflow.action_approved=0;c->workflow.pending_request[0]=0;}
                 vs_trace(c,"directive-rejected",why);if(why_detail[0])vs_trace(c,"directive-detail",why_detail);
-                if(gate==-1||gate==-6||gate==-7){
+                if(gate==-1||gate==-8||gate==-6||gate==-7){
                     /* Recovery budget spent: stop with an actionable report
                        instead of a bare gate error, and arm the next-turn
                        reminder so a re-issue starts directive-first. */
                     char report[2048];
                     vs_trace(c,"directive-rejected-limit","malformed-directive recovery attempts exhausted; stopping the turn to avoid a silent loop");
                     snprintf(report,sizeof(report),
-                        "The agent stopped after %d recovery attempt(s) that all produced invalid or unactionable directives, so nothing was executed. Last rejection: %s%s. The offending response was: \"%.300s\". Re-issue the request so the model re-attempts with corrected [[VS_TOOL ...]] syntax (well-formed name=\"value\" attributes, task_id from the accepted plan where required), or adjust the plan and try again.",
-                        (gate==-1?VS_MAX_MALFORMED_RECOVERIES:VS_MAX_TASK_GATE_RECOVERIES),why,detail,ans);
+                        "The agent stopped after %d recovery attempt(s) that all produced invalid or unactionable directives, so the rejected batch did not run. Last rejection: %s%s. The offending response was: \"%.300s\". Re-issue the request so the model re-attempts with corrected [[VS_TOOL ...]] syntax (well-formed name=\"value\" attributes, task_id from the accepted plan where required), or adjust the plan and try again.",
+                        ((gate==-1||gate==-8)?VS_MAX_MALFORMED_RECOVERIES:VS_MAX_TASK_GATE_RECOVERIES),why,detail,ans);
                     free(ans);ans=dupstr(report);
                     if(!ans)ans=dupstr(why);
                     c->agent_stalled_on_malformed=1;
@@ -1481,10 +1492,31 @@ char *vs_agent_turn(VSContext *c,const char *user){
             break;
         }
         if((tool||mcp)&&strstr(ans,"[[VS_FINAL]]")){char *clean=strip_marker(ans,"[[VS_FINAL]]");vs_trace(c,"protocol","deferred premature VS_FINAL because executable directives are pending");if(clean){free(ans);ans=clean;tool=strstr(ans,"[[VS_TOOL ");mcp=strstr(ans,"[[VS_MCP ");}}
-        if(!tool&&!mcp&&(execution_mode||actual_tool_seen)&&false_tool_unavailable_claim(ans)&&tool_recoveries<VS_MAX_TOOL_RECOVERIES){char *probe=0,*recover=0;int pst=-1;tool_recoveries++;snprintf(step,sizeof(step),"model claimed tool channel unavailable; probing command runner (%d/%d)",tool_recoveries,VS_MAX_TOOL_RECOVERIES);vs_trace(c,"tool-health",step);probe=vs_run_command_ctx(c,"printf 'VIBESOLARIS_COMMAND_RUNNER_OK\\n'",&pst);if(probe&&pst==0&&strstr(probe,"VIBESOLARIS_COMMAND_RUNNER_OK")){command_runner_confirmed=1;vs_trace(c,"tool-health","command runner health probe passed; false blocker suppressed");agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);agent_compact(c,task_anchor,round+1);recover=tool_channel_recovery_prompt(task_anchor,last_tool_result,ans,actual_tool_seen,take_effective_checkpoint(c,ecp,sizeof ecp));free(probe);free(prompt);prompt=recover;if(!prompt){vs_trace(c,"memory-error","could not allocate recovery prompt");break;}continue;}if(probe)free(probe);command_runner_confirmed=0;vs_trace(c,"tool-health","command runner health probe failed; treating availability as a host problem");}
+        if(!tool&&!mcp&&(execution_mode||actual_tool_seen)&&false_tool_unavailable_claim(ans)&&tool_recoveries<VS_MAX_TOOL_RECOVERIES){char *probe=0,*recover=0;int pst=-1;tool_recoveries++;snprintf(step,sizeof(step),"model claimed tool channel unavailable; probing command runner (%d/%d)",tool_recoveries,VS_MAX_TOOL_RECOVERIES);vs_trace(c,"tool-health",step);probe=vs_run_command_ctx(c,"printf 'VIBESOLARIS_COMMAND_RUNNER_OK\\n'",&pst);if(probe&&pst==0&&strstr(probe,"VIBESOLARIS_COMMAND_RUNNER_OK")){command_runner_confirmed=1;vs_trace(c,"tool-health","command runner health probe passed; false blocker suppressed");agent_compact(c,task_anchor,round+1);recover=tool_channel_recovery_prompt(task_anchor,evidence_retained?retained_evidence:last_tool_result,ans,actual_tool_seen,take_effective_checkpoint(c));request_kind="repair";free(probe);free(prompt);prompt=recover;if(!prompt){vs_trace(c,"memory-error","could not allocate recovery prompt");break;}continue;}if(probe)free(probe);command_runner_confirmed=0;vs_trace(c,"tool-health","command runner health probe failed; treating availability as a host problem");}
         if(!tool&&!mcp&&strstr(ans,"[[VS_NEED_USER")){char *marker=strstr(ans,"[[VS_NEED_USER"),*q=attr(marker,"question");int oi;c->pending_question=0;c->question_option_count=0;c->question[0]=0;memset(c->question_options,0,sizeof(c->question_options));if(q&&*q){unesc(q);strncpy(c->question,q,sizeof(c->question)-1);c->pending_question=1;c->pending_question_revision++;for(oi=0;oi<VS_NEED_USER_MAX_OPTIONS;oi++){char key[16];char *option;snprintf(key,sizeof(key),"option%d",oi+1);option=attr(marker,key);if(!option)break;unesc(option);if(!*option||strlen(option)>=VS_NEED_USER_OPTION_MAX){free(option);c->question_option_count=0;memset(c->question_options,0,sizeof(c->question_options));break;}strncpy(c->question_options[oi],option,sizeof(c->question_options[oi])-1);c->question_option_count++;free(option);}free(ans);ans=q;}else{free(q);free(ans);ans=dupstr("The agent needs clarification before it can continue.");}vs_trace(c,"agent","paused because model needs user input");break;}
         if(!tool&&!mcp&&strstr(ans,"[[VS_FINAL]]")){char *clean=strip_marker(ans,"[[VS_FINAL]]");int i,all_complete=c->workflow.task_count>0;if(clean){free(ans);ans=clean;}for(i=0;i<c->workflow.task_count;i++)if(c->workflow.tasks[i].status!=VS_TASK_COMPLETED)all_complete=0;if(all_complete)c->workflow.phase=VS_WORKFLOW_COMPLETED;vs_trace(c,"agent",all_complete?"completed with explicit final marker":"turn ended with explicit final marker; remaining tasks retain host-observed status");break;}
         if(!tool&&!mcp){
+            /* An empty provider completion is a transport-level failure, not
+               model narration: it must never burn no-marker recovery
+               budget or be quoted back as if the model had said it.  Nudge
+               and retry a bounded number of times, then stop with a
+               transport-flavored report. */
+            if(!*ans||!strncmp(ans,"The provider returned an empty response",39)){
+                if(empty_completions<VS_MAX_EMPTY_COMPLETION_RETRIES){
+                    char *next;
+                    empty_completions++;request_kind="repair";
+                    snprintf(step,sizeof(step),"empty provider completion; retrying with a nudge (%d/%d)",empty_completions,VS_MAX_EMPTY_COMPLETION_RETRIES);
+                    vs_trace(c,"empty-completion",step);
+                    next=dupstr("Your previous response arrived EMPTY: the gateway delivered thinking with no text content, so nothing could execute. Re-issue your intended action as concrete [[VS_TOOL ...]] directives now (each naming task_id from the accepted plan where required), or [[VS_FINAL]] only if the task is genuinely complete.");
+                    free(prompt);prompt=next;
+                    if(!prompt){vs_trace(c,"memory-error","could not allocate empty-completion retry prompt");break;}
+                    continue;
+                }
+                vs_trace(c,"empty-completion-limit","provider kept returning empty completions; stopping the turn");
+                free(ans);ans=dupstr("The provider repeatedly returned empty responses (thinking-only content with no text), so the agent could not continue. This is a model/gateway-side issue rather than an agent error: check the gateway's thinking/streaming configuration, or switch model or provider, then re-issue the request.");
+                if(!ans){vs_trace(c,"memory-error","could not allocate empty-completion failure report");break;}
+                break;
+            }
             /* Read-only repository inspection is actionable even in Plan mode.
                Haiku/small models sometimes mistake custom tool directives for
                unavailable function calling; retry with an explicit read action. */
@@ -1495,31 +1527,9 @@ char *vs_agent_turn(VSContext *c,const char *user){
                     snprintf(retry,sz,"USER_REQUEST: %s\n\nLOCAL_FILESYSTEM_ACCESS_IS_AVAILABLE. Your current working directory is %s. This is an inspection request; issue [[VS_TOOL list path=\".\" depth=\"2\" limit=\"100\"]] on its own line NOW. Read-only inspection does not require plan approval or a task_id. Do not claim you cannot access the files; do not ask the user to paste anything.",original,c->cwd);
                     tool_recoveries++;
                     vs_trace(c,"tool-recovery","inspection answer omitted file tools; requesting explicit local directory listing");
-                    agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);
-                    free(prompt);prompt=retry;continue;
+
+                    request_kind="repair";free(prompt);prompt=retry;continue;
                 }
-            }
-            /* An empty provider completion is a transport-level failure, not
-               model narration: it must never burn no-marker recovery
-               budget or be quoted back as if the model had said it.  Nudge
-               and retry a bounded number of times, then stop with a
-               transport-flavored report. */
-            if(!strncmp(ans,"The provider returned an empty response",39)){
-                if(empty_completions<VS_MAX_EMPTY_COMPLETION_RETRIES){
-                    char *next;
-                    empty_completions++;
-                    snprintf(step,sizeof(step),"empty provider completion; retrying with a nudge (%d/%d)",empty_completions,VS_MAX_EMPTY_COMPLETION_RETRIES);
-                    vs_trace(c,"empty-completion",step);
-                    agent_history_add(c,"user",prompt);
-                    next=dupstr("Your previous response arrived EMPTY: the gateway delivered thinking with no text content, so nothing could execute. Re-issue your intended action as concrete [[VS_TOOL ...]] directives now (each naming task_id from the accepted plan where required), or [[VS_FINAL]] only if the task is genuinely complete.");
-                    free(prompt);prompt=next;
-                    if(!prompt){vs_trace(c,"memory-error","could not allocate empty-completion retry prompt");break;}
-                    continue;
-                }
-                vs_trace(c,"empty-completion-limit","provider kept returning empty completions; stopping the turn");
-                free(ans);ans=dupstr("The provider repeatedly returned empty responses (thinking-only content with no text), so this turn made no progress. This is a model/gateway-side issue rather than an agent error: check the gateway's thinking/streaming configuration, or switch model or provider, then re-issue the request.");
-                if(!ans){vs_trace(c,"memory-error","could not allocate empty-completion failure report");break;}
-                break;
             }
             if(execution_mode||actual_tool_seen||confirmation_intent(original)||(c->workflow.mode==VS_MODE_AUTO&&prospective_language(ans))){
                 plan_continues++;no_progress++;
@@ -1533,15 +1543,15 @@ char *vs_agent_turn(VSContext *c,const char *user){
                     char report[1024];size_t rl;
                     vs_trace(c,"no-marker-limit","model kept emitting prose without any executable marker; stopping the turn to avoid a silent round ceiling loop");
                     rl=(size_t)snprintf(report,sizeof(report),
-                        "The agent stopped after %d consecutive responses that contained no [[VS_TOOL]]/[[VS_MCP]]/[[VS_FINAL]] marker, so nothing was executed. The last response said: \"%.300s%s\". To continue, the model must emit concrete [[VS_TOOL ...]] directives (each naming task_id from the accepted plan where required) or [[VS_FINAL]] when complete; describing the work in prose does not advance the task. Re-issue the request or adjust the plan and try again.",
+                        "The agent stopped after %d consecutive responses that contained no [[VS_TOOL]]/[[VS_MCP]]/[[VS_FINAL]] marker. No action ran for those responses. The last response said: \"%.300s%s\". To continue, the model must emit concrete [[VS_TOOL ...]] directives (each naming task_id from the accepted plan where required) or [[VS_FINAL]] when complete; describing the work in prose does not advance the task. Re-issue the request or adjust the plan and try again.",
                         no_progress,ans,strlen(ans)>300?"...":"");
                     free(ans);ans=dupstr(report);
                     if(!ans){vs_trace(c,"memory-error","could not allocate no-marker failure report");break;}
                     c->agent_stalled_on_narration=1;
                     break;
                 }
-                snprintf(step,sizeof(step),"execution response had no directive/final marker; continuing (%d/%d) before the turn stops",no_progress,VS_MAX_NO_MARKER_RECOVERIES);vs_trace(c,"auto-continue",step);agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);next=no_marker_recovery_prompt(task_anchor,ans,no_progress,take_effective_checkpoint(c,ecp,sizeof ecp));free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate no-marker recovery prompt");break;}continue;}
-            if(plan_continues<(c->workflow.mode==VS_MODE_AUTO?VS_MAX_PLAN_CONTINUES*2:VS_MAX_PLAN_CONTINUES)&&should_auto_continue(original,ans)){plan_continues++;snprintf(step,sizeof(step),"planning-only response detected; continuing (%d/%d)",plan_continues,c->workflow.mode==VS_MODE_AUTO?VS_MAX_PLAN_CONTINUES*2:VS_MAX_PLAN_CONTINUES);vs_trace(c,"auto-continue",step);agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);next=continuation_prompt(task_anchor,0,1,take_effective_checkpoint(c,ecp,sizeof ecp));free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate continuation prompt");break;}continue;}
+                snprintf(step,sizeof(step),"execution response had no directive/final marker; continuing (%d/%d) before the turn stops",no_progress,VS_MAX_NO_MARKER_RECOVERIES);vs_trace(c,"auto-continue",step);request_kind="repair";next=no_marker_recovery_prompt(task_anchor,ans,no_progress,take_effective_checkpoint(c));free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate no-marker recovery prompt");break;}continue;}
+            if(plan_continues<(c->workflow.mode==VS_MODE_AUTO?VS_MAX_PLAN_CONTINUES*2:VS_MAX_PLAN_CONTINUES)&&should_auto_continue(original,ans)){plan_continues++;snprintf(step,sizeof(step),"planning-only response detected; continuing (%d/%d)",plan_continues,c->workflow.mode==VS_MODE_AUTO?VS_MAX_PLAN_CONTINUES*2:VS_MAX_PLAN_CONTINUES);vs_trace(c,"auto-continue",step);next=continuation_prompt(task_anchor,0,1,take_effective_checkpoint(c));free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate continuation prompt");break;}continue;}
             vs_trace(c,"agent","completed informational turn without tool work");
             /* The user asked for work (or nudged a stuck turn) and nothing
                executed: arm the resume reminder so the next message starts
@@ -1549,12 +1559,31 @@ char *vs_agent_turn(VSContext *c,const char *user){
             if(execution_mode||confirmation_intent(original))c->agent_stalled_on_narration=1;
             break;
         }
-        plan_continues=0;actual_tool_seen=1;execution_mode=1;if(!vs_workflow_authorized(&c->workflow))explore_rounds++;if(vs_cancel_requested(c)){cancelled=1;vs_trace(c,"cancel","agent turn stopped before tool action");break;}
-        {char *sig=directive_signature(ans);if(sig&&last_directives&&!strcmp(sig,last_directives)){free(sig);vs_trace(c,"no-progress","same tool directive repeated after its previous result; refusing to execute it again");result=dupstr("ERROR: this exact directive batch was already executed in this turn and its result is shown above; it was not run again. Continue with a different concrete action, VS_NEED_USER for a genuine blocker, or VS_FINAL when complete.");if(!result){vs_trace(c,"memory-error","could not allocate refusal result");break;}vs_trace(c,"tool-output",result);free(last_tool_result);last_tool_result=dupstr(result);agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);next=continuation_prompt(task_anchor,result,0,take_effective_checkpoint(c,ecp,sizeof ecp));free(result);free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate next tool-round prompt");break;}continue;}if(sig){free(last_directives);last_directives=sig;}}
+        plan_continues=0;execution_mode=1;if(vs_cancel_requested(c)){cancelled=1;vs_trace(c,"cancel","agent turn stopped before tool action");break;}
+        if(plan_has_side_effects(ans)){
+            char *sig=directive_signature(ans);int i;
+            if(!sig){vs_trace(c,"memory-error","could not track mutation batch; stopping before dispatch");break;}
+            for(i=0;i<dispatched_count;i++)if(!strcmp(sig,dispatched[i]))break;
+            if(i<dispatched_count){
+                const char *refusal="That exact mutation batch already ran this turn; it was not repeated. Use the retained tool evidence and choose a different action, ask the user, or finish.";
+                free(sig);vs_trace(c,"no-progress",refusal);
+                if(++replay_refusals>=VS_MAX_NO_MARKER_RECOVERIES){free(ans);ans=dupstr(refusal);break;}
+                request_kind="repair";next=continuation_prompt(task_anchor,refusal,0,take_effective_checkpoint(c));
+                free(prompt);prompt=next;if(!prompt)break;continue;
+            }
+            dispatched[dispatched_count++]=sig;
+        }
+        actual_tool_seen=1;if(!vs_workflow_authorized(&c->workflow))explore_rounds++;
         {int dc=directive_count(ans),active=c->workflow.current_task_id;snprintf(step,sizeof(step),"executing %d directive(s)%s serially",dc,dc>1?" as a batch":"");vs_trace(c,"tool-batch",step);if(active)vs_workflow_set_task_status(&c->workflow,active,VS_TASK_RUNNING,"running serially");if(c->workflow.mode==VS_MODE_MANUAL)(void)vs_workflow_consume_action_approval(&c->workflow);result=execute_batch(c,ans,&command_runner_confirmed);if(active&&result&&strstr(result,"COMMAND_RUNNER_STATUS: host_error"))vs_workflow_set_task_status(&c->workflow,active,VS_TASK_FAILED,result);}no_progress=0;
         if(result){char *bounded=vs_compact_text_limit(result,VS_AGENT_TOOL_RESULT_MAX,"tool result compacted for model context");if(bounded){if(strlen(bounded)<strlen(result))vs_trace(c,"limit","tool result compacted to keep autonomous context bounded");free(result);result=bounded;}vs_trace(c,"tool-output",result);}
-        if(vs_cancel_requested(c)){cancelled=1;free(result);result=0;vs_trace(c,"cancel","agent turn stopped after tool returned");break;}
-        free(last_tool_result);last_tool_result=result?dupstr(result):0;agent_history_add(c,"user",prompt);agent_history_add(c,"assistant",ans);agent_compact(c,task_anchor,round+1);next=continuation_prompt(task_anchor,result,0,take_effective_checkpoint(c,ecp,sizeof ecp));if(!next){free(result);vs_trace(c,"memory-error","could not allocate next tool-round prompt");break;}free(result);free(prompt);prompt=next;
+        if(result){
+            free(last_tool_result);evidence_retained=agent_history_pair(c,ans,result);
+            last_tool_result=evidence_retained?NULL:dupstr(result);
+        }
+        if(vs_cancel_requested(c)){cancelled=1;free(result);vs_trace(c,"cancel","agent turn stopped after tool returned");break;}
+        agent_compact(c,task_anchor,round+1);
+        next=continuation_prompt(task_anchor,evidence_retained?retained_evidence:last_tool_result,0,take_effective_checkpoint(c));
+        free(result);free(prompt);prompt=next;if(!prompt){vs_trace(c,"memory-error","could not allocate next tool-round prompt");break;}
     }
     if(!cancelled&&round>=max_rounds){snprintf(step,sizeof(step),"maximum autonomous agent rounds reached (%d); tools remain available next turn",max_rounds);vs_trace(c,"limit",step);if(execution_mode||(ans&&(strstr(ans,"[[VS_TOOL ")||strstr(ans,"[[VS_MCP ")))){free(ans);ans=dupstr("The single-turn autonomous ceiling was reached while work was still in progress. The task was not marked complete; continue from the existing files and conversation state, or raise VIBESOLARIS_MAX_AGENT_ROUNDS (up to 256).");}}
     if(cancelled){vs_workflow_clear_pending_task(c);free(ans);ans=dupstr("Stopped by user.");}
@@ -1563,7 +1592,8 @@ char *vs_agent_turn(VSContext *c,const char *user){
        turn boundary: the next turn's start resets the history, and /compact
        (agent_compact_force) needs the retained state to be meaningful when
        the user invokes it between turns. */
-    free(prompt);free(task_anchor);free(last_tool_result);free(last_directives);
+    while(dispatched_count>0)free(dispatched[--dispatched_count]);
+    free(prompt);free(task_anchor);free(last_tool_result);
     if(ans&&original){
         if(!c->suppress_history_once){vs_history_add(c,"user",original);vs_history_add(c,"assistant",ans);}
         else c->suppress_history_once=0;

@@ -28,41 +28,41 @@ static char *d(const char*s){size_t n=strlen(s);char*p=(char*)malloc(n+1);if(p)m
 static char *read_all(const char *p){FILE*f=fopen(p,"rb");long n;char*b;if(!f)return NULL;fseek(f,0,SEEK_END);n=ftell(f);rewind(f);b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return NULL;}if(n>0&&fread(b,1,(size_t)n,f)!=(size_t)n){fclose(f);free(b);return NULL;}b[n]=0;fclose(f);return b;}
 
 char *vs_chat(VSContext*c,const char*prompt){
-    char b[4096];(void)c;chats++;
+    char b[4096];const char *ev=c->agent_history_count>1?c->agent_history[c->agent_history_count-1].content:"";chats++;
     if(chats==1){snprintf(b,sizeof(b),"[[VS_TOOL grep task_id=\"1\" path=\"%s\" pattern=\"needle\" case_insensitive=\"0\" context=\"0\" limit=\"20\"]]",root);return d(b);}
     if(chats==2){
-        if(strstr(prompt,"needle is here")&&strstr(prompt,"[matches="))grep_seen=1;
+        if(strstr(ev,"needle is here")&&strstr(ev,"[matches="))grep_seen=1;
         snprintf(b,sizeof(b),"[[VS_TOOL glob task_id=\"1\" path=\"%s\" pattern=\"*.c\"]]",root);return d(b);}
     if(chats==3){
-        if(strstr(prompt,"c1.c"))glob_seen=1;
+        if(strstr(ev,"c1.c"))glob_seen=1;
         snprintf(b,sizeof(b),"[[VS_TOOL edit task_id=\"1\" path=\"%s\" search=\"first line\" replace=\"edited first line\"]]",file1);return d(b);}
     if(chats==4){
-        if(strstr(prompt,"edit")||strstr(prompt,"replacements")||strstr(prompt,"OK"))edit_seen=1;
+        if(strstr(ev,"edit")||strstr(ev,"replacements")||strstr(ev,"OK"))edit_seen=1;
         snprintf(b,sizeof(b),"[[VS_TOOL task_create task_id=\"1\" title=\"Extended dispatch task\" description=\"verify\" priority=\"high\"]]");return d(b);}
     if(chats==5){
-        if(strstr(prompt,"OK: task")||strstr(prompt,"task 1 created"))task_seen=1;
+        if(strstr(ev,"OK: task")||strstr(ev,"task 1 created"))task_seen=1;
         /* genuinely unknown operation: preflight gate -1, must recover not die */
         return d("[[VS_TOOL frobnicate task_id=\"1\" x=\"1\"]]");}
     if(chats==6){
-        if(strstr(prompt,"ERROR:")&&strstr(prompt,"Supported operations")&&strstr(prompt,"unknown operation \"frobnicate\""))recovery_unknown_seen=1;
+        if(strstr(prompt,"Rejected:")&&strstr(prompt,"unknown operation \"frobnicate\""))recovery_unknown_seen=1;
         /* truncated marker: preflight gate -8 recovery path */
         return d("I will read the file now.\n[[VS_TOOL read task_id=\"1\" path=\"x");}
     if(chats==7){
-        if(strstr(prompt,"ERROR:")&&strstr(prompt,"truncated")&&strstr(prompt,"Details:"))recovery_trunc_seen=1;
+        if(strstr(prompt,"The previous directive was truncated. Re-emit one shorter, complete directive"))recovery_trunc_seen=1;
         /* misspelled attribute: schema gate -1 with a precise diagnostic */
         return d("[[VS_TOOL read task_id=\"1\" pah=\"x\"]]");}
     if(chats==8){
-        if(strstr(prompt,"ERROR:")&&strstr(prompt,"attribute \"pah\" is not allowed for read")&&strstr(prompt,"allowed:"))recovery_badattr_seen=1;
+        if(strstr(prompt,"Rejected:")&&strstr(prompt,"attribute \"pah\" is not allowed for read")&&strstr(prompt,"Emit only the corrected action"))recovery_badattr_seen=1;
         /* host-interactive tool must return guidance, not kill the turn */
         return d("[[VS_TOOL ask_user_question task_id=\"1\" question=\"pick\" options=\"a|b\"]]");}
     if(chats==9){
-        if(strstr(prompt,"VS_NEED_USER"))ask_seen=1;
+        if(strstr(ev,"VS_NEED_USER"))ask_seen=1;
         /* an illustrative directive mention in prose ("[[VS_TOOL read ...]]")
            must be skipped, not fail the batch; "..." inside a QUOTED value
            (cmd="echo ...") must stay a real directive; the real read must run */
         return d("Then I will emit [[VS_TOOL read ...]] like so, or run [[VS_TOOL run task_id=\"1\" cmd=\"echo ...\"]] instead.\n[[VS_TOOL read task_id=\"1\" path=\"definitely-missing-file.txt\"]]");}
     if(chats==10){
-        if(strstr(prompt,"unable to read file")&&strstr(prompt,"directive 2")&&!strstr(prompt,"unknown operation"))placeholder_seen=1;
+        if(strstr(ev,"unable to read file")&&strstr(ev,"directive 2")&&!strstr(ev,"unknown operation"))placeholder_seen=1;
         return d("[[VS_FINAL]]extended tools ok");}
     return d("[[VS_FINAL]]unexpected");}
 

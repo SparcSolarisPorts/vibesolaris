@@ -18,7 +18,7 @@ static int stream_calls=0,plain_calls=0;
 static int recover_with_text=1;          /* 0 => gateway ignores disabled-thinking */
 static char last_trace_tag[64],last_trace_msg[512];
 static int saw_shape_retry=0;
-static int stream_result=0;              /* 0 => deliver, <0 => transport failure */
+static int stream_result=0;              /* 0 => deliver, nonzero => fail before (<0) or after (>0) delivery */
 static const char *feed_sse=NULL;
 static size_t feed_len=0,feed_slice=0;   /* 0 => deliver the whole document at once */
 
@@ -51,7 +51,7 @@ int vs_http_post_stream_ctx(VSContext *ctx,const char *url,const char *headers[]
         if(callback(userdata,feed_sse+delivered,n)!=0)return -1;
         delivered+=n;
     }
-    return 0;
+    return stream_result>0?-1:0;
 }
 const char *vs_command_shell_name(void){return "sh";}
 char *vs_mcp_prompt_fragment(const VSContext *c){(void)c;return NULL;}
@@ -162,7 +162,9 @@ static const char *const ANTHROPIC_TOOL_SSE=
     "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\"}}\n"
     "\n"
     "event: content_block_delta\n"
-    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail no newline\"}}";
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail no newline\"}}\n\n"
+    "event: message_stop\n"
+    "data: {\"type\":\"message_stop\"}";
 
 /* OpenAI dialect: choices[].delta.content, terminated by [DONE]. */
 static const char *const OPENAI_SSE=
@@ -188,7 +190,8 @@ static const char *const OPENAI_REASONING_SSE=
 #define UTF8_TEXT "caf\xc3\xa9 \xe4\xb8\x96\xe7\x95\x8c"
 static const char *const ANTHROPIC_UTF8_SSE=
     "event: content_block_delta\n"
-    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"caf\xc3\xa9 \xe4\xb8\x96\xe7\x95\x8c\"}}\n";
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"caf\xc3\xa9 \xe4\xb8\x96\xe7\x95\x8c\"}}\n\n"
+    "data: {\"type\":\"message_stop\"}\n";
 
 int main(void){
     char *out;
@@ -326,6 +329,57 @@ int main(void){
     if(ctx.provider_cache_read_tokens!=40||ctx.provider_cache_write_tokens!=5||ctx.provider_total_tokens!=110){fprintf(stderr,"FAIL: partial usage preserves cache counts\n");fails++;}else printf("ok: partial usage preserves cache counts\n");
 
     printf("-- degradation and edge cases --\n");
+    /* Distinguish a rejection eligible for compaction from an error after
+       output has started. Neither may fall back to a second HTTP request. */
+    {
+        static const struct {
+            VSProtocolKind protocol;
+            const char *body;
+            const char *live;
+            int overflow;
+            int transport_failure;
+        } cases[]={
+            {VS_PROTOCOL_ANTHROPIC,
+             "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}}\n\n", "", 1, 0},
+            {VS_PROTOCOL_OPENAI,
+             "data: {\"error\":{\"code\":\"context_length_exceeded\"}}\n\n", "", 1, 0},
+            {VS_PROTOCOL_OPENAI,
+             "{\"error\":{\"code\":\"context_length_exceeded\"}}", "", 1, 0},
+            {VS_PROTOCOL_ANTHROPIC,
+             "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+             "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}}\n\n", "partial", 0, 0},
+            {VS_PROTOCOL_OPENAI,
+             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+             "data: {\"error\":{\"code\":\"context_length_exceeded\"}}\n\n", "partial", 0, 0},
+            {VS_PROTOCOL_ANTHROPIC,
+             "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n", "partial", 0, 0},
+            {VS_PROTOCOL_OPENAI,
+             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n", "partial", 0, 0},
+            {VS_PROTOCOL_ANTHROPIC,
+             "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+             "data: {\"type\":\"message_stop\"}\n\n", "partial", 0, 1},
+            {VS_PROTOCOL_OPENAI,
+             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"stop\"}]}\n\n"
+             "data: [DONE]\n\n", "partial", 0, 1}
+        };
+        size_t i;
+        for(i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
+            const char *expected=cases[i].overflow
+                ? "The provider rejected the request because it exceeds the model context limit."
+                : "Streaming provider response failed.";
+            setup(VS_PROVIDER_CUSTOM,cases[i].protocol,"https://gateway.example.test/v1");
+            feed(cases[i].body);feed_slice=1;stream_result=cases[i].transport_failure;
+            out=vs_chat(&ctx,"hi");
+            if(!out||strcmp(out,expected)||strcmp(emitted,cases[i].live)||
+               ctx.provider_context_overflow!=cases[i].overflow||ctx.provider_stream_interrupted==cases[i].overflow||stream_calls!=1||plain_calls!=0){
+                fprintf(stderr,"FAIL: stream recovery case %zu: out=[%s] live=[%s] overflow=%d stream=%d plain=%d\n",
+                        i,out?out:"(null)",emitted,ctx.provider_context_overflow,stream_calls,plain_calls);
+                fails++;
+            }else printf("ok: stream recovery case %zu\n",i);
+            free(out);
+        }
+    }
+
     /* An SSE error event aborts the streaming read and retries without streaming. */
     setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_ANTHROPIC,"https://gateway.example.test/v1/messages");
     feed("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n");feed_slice=3;
@@ -343,13 +397,11 @@ int main(void){
     if(stream_calls!=1||plain_calls!=1){fprintf(stderr,"FAIL: fallback call counts wrong (stream=%d plain=%d)\n",stream_calls,plain_calls);fails++;}
     free(out);
 
-    /* A live callback that aborts (cancelled TUI/GUI paint) also degrades, and
-       the partial text is not returned as the answer. */
+    /* An abort after live output is terminal; never issue a second request. */
     setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_ANTHROPIC,"https://gateway.example.test/v1/messages");
     ctx.stream_callback=abort_stream;feed(ANTHROPIC_SSE);feed_slice=1;
     out=vs_chat(&ctx,"hi");
-    if(!out||strcmp(out,"plain")!=0){fprintf(stderr,"FAIL: aborted live callback should fall back, got [%s]\n",out?out:"(null)");fails++;}else printf("ok: aborted live callback falls back to the non-streaming call\n");
-    if(plain_calls!=1){fprintf(stderr,"FAIL: expected a non-streaming retry after abort, got %d\n",plain_calls);fails++;}
+    if(!out||strcmp(out,"Streaming provider response failed.")||!ctx.provider_stream_interrupted||plain_calls!=0){fprintf(stderr,"FAIL: aborted live callback should stop without fallback, got [%s]\n",out?out:"(null)");fails++;}else printf("ok: aborted live callback stops without fallback\n");
     free(out);
 
     /* A text-less stream (usage/thinking only) must fall back to the
@@ -496,6 +548,7 @@ int main(void){
         for(i=0;i<400;i++){
             w+=sprintf(w,"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"chunk%03lu\"}}\n\n",(unsigned long)i);
         }
+        sprintf(w,"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         feed(big);feed_slice=1;
         out=vs_chat(&ctx,"hi");
         {

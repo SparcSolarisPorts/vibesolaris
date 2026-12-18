@@ -22,24 +22,25 @@ char *vs_chat(VSContext *c,const char *p){
     if(strstr(p,"INTERNAL_CONTEXT_COMPACTION")){compact_chats++;return d("FORCED_STATE: investigated the failure thoroughly");}
     chats++;
     if(strstr(p,"arrived EMPTY"))empty_nudges_seen++;
+    const char *e=c->agent_history_count>1?c->agent_history[c->agent_history_count-1].content:p;
     if(scenario==1)return d("[[VS_TOOL run task_id=\"2\" cmd=\"printf early\"]]");
     if(scenario==2){
         if(chats==1)return d("[[VS_TOOL plan_task_complete task_id=\"99\" summary=\"ghost\"]]");
-        if(chats==2){if(!strstr(p,"not part of the accepted plan"))return d("[[VS_FINAL]]missing unknown-task feedback");return d("[[VS_TOOL plan_task_complete task_id=\"1\" summary=\"done\"]]");}
+        if(chats==2){if(!strstr(e,"not part of the accepted plan"))return d("[[VS_FINAL]]missing unknown-task feedback");return d("[[VS_TOOL plan_task_complete task_id=\"1\" summary=\"done\"]]");}
         return d("[[VS_FINAL]]ok");}
     if(scenario==3){
         if(chats==1)return d("[[VS_TOOL todo task_id=\"1\" items=\"alpha|beta\"]]");
         if(chats==2)return d("[[VS_TOOL todo task_id=\"1\" index=\"9\" status=\"completed\"]]");
-        if(chats==3){if(!strstr(p,"out of range"))return d("[[VS_FINAL]]missing range error");return d("[[VS_TOOL todo task_id=\"1\" index=\"1\" status=\"bogus\"]]");}
-        if(chats==4){if(!strstr(p,"must be pending"))return d("[[VS_FINAL]]missing status error");return d("[[VS_TOOL todo task_id=\"1\" index=\"2\" status=\"completed\"]]");}
+        if(chats==3){if(!strstr(e,"out of range"))return d("[[VS_FINAL]]missing range error");return d("[[VS_TOOL todo task_id=\"1\" index=\"1\" status=\"bogus\"]]");}
+        if(chats==4){if(!strstr(e,"must be pending"))return d("[[VS_FINAL]]missing status error");return d("[[VS_TOOL todo task_id=\"1\" index=\"2\" status=\"completed\"]]");}
         return d("[[VS_FINAL]]ok");}
     if(scenario==4){char b[1024];
         if(chats==1){snprintf(b,sizeof(b),"[[VS_TOOL list task_id=\"1\" path=\"%s\" depth=\"1\" limit=\"20\"]]\n[[VS_TOOL search task_id=\"1\" path=\"%s\" query=\"needle\" limit=\"20\"]]\n[[VS_TOOL read task_id=\"1\" path=\"%s\"]]",root,root,file1);return d(b);}
-        if(strstr(p,"executed in parallel")&&strstr(p,"alpha needle")&&strstr(p,"beta needle"))parallel_seen=1;
+        if(strstr(e,"executed in parallel")&&strstr(e,"alpha needle")&&strstr(e,"beta needle"))parallel_seen=1;
         return d("[[VS_FINAL]]ok");}
     if(scenario==5){char b[640];
         if(chats==1){snprintf(b,sizeof(b),"[[VS_TOOL subagent task_id=\"1\" task=\"research topic\"]]\n[[VS_TOOL list task_id=\"1\" path=\"%s\" depth=\"1\" limit=\"20\"]]",root);return d(b);}
-        if(strstr(p,"research complete")&&strstr(p,"executed in parallel"))mixed_seen=1;
+        if(strstr(e,"research complete")&&strstr(e,"executed in parallel"))mixed_seen=1;
         return d("[[VS_FINAL]]ok");}
     if(scenario==6){
         if(chats==1)return d("[[VS_TOOL run task_id=\"1\" cmd=\"printf step\"]]");
@@ -163,7 +164,7 @@ int main(void)
     free(out);
     if(c.agent_history_count<=0){fprintf(stderr,"scenario 6: no working history to compact\n");return 6;}
     agent_compact_force(&c,"manual compaction");
-    if(compact_chats!=1||!c.agent_checkpoint||!strstr(c.agent_checkpoint,"FORCED_STATE")||c.agent_history_count!=0){fprintf(stderr,"scenario 6 (forced compaction) failed: compact_chats=%d checkpoint=%s history=%d\n",compact_chats,c.agent_checkpoint?c.agent_checkpoint:"(null)",c.agent_history_count);return 6;}
+    if(compact_chats!=1||!c.agent_checkpoint||!strstr(c.agent_checkpoint,"FORCED_STATE")||c.agent_history_count!=3||!strstr(c.agent_history[2].content,"out")){fprintf(stderr,"scenario 6 (forced compaction) failed: compact_chats=%d checkpoint=%s history=%d\n",compact_chats,c.agent_checkpoint?c.agent_checkpoint:"(null)",c.agent_history_count);return 6;}
     puts("ok: forced compaction replaces working state on demand");
 
     /* 7: the compacted working state survives into the next turn's prompt. */

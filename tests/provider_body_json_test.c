@@ -200,6 +200,48 @@ static int check_stream_bypass(VSContext *c){
     return 1;
 }
 
+static int check_agent_evidence(VSContext *c,int anthropic){
+    static VSHistoryMessage history[]={
+        {"user","fixture-root",sizeof("fixture-root")-1},
+        {"assistant","fixture-earlier-action",sizeof("fixture-earlier-action")-1},
+        {"user","fixture-local-reference",sizeof("fixture-local-reference")-1},
+        {"assistant","fixture-latest-action",sizeof("fixture-latest-action")-1},
+        {"user","fixture-latest-evidence",sizeof("fixture-latest-evidence")-1}
+    };
+    const char *what=anthropic?"Anthropic agent evidence":"OpenAI agent evidence";
+    const char *prefix="{\"role\":\"user\",\"content\":\"fixture-root\"},"
+                       "{\"role\":\"assistant\",\"content\":\"fixture-earlier-action\"},"
+                       "{\"role\":\"user\",\"content\":\"fixture-local-reference\"},"
+                       "{\"role\":\"assistant\",\"content\":\"fixture-latest-action\"},"
+                       "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"fixture-latest-evidence\"";
+    const char *suffix=anthropic?
+        ",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"fixture-continue\"}]}]":
+        "},{\"type\":\"text\",\"text\":\"fixture-continue\"}]}]";
+    const char *evidence="fixture-latest-evidence";
+    int mark=all_body_count,i,ok;
+    c->provider.kind=VS_PROVIDER_CUSTOM;
+    c->provider.protocol=anthropic?VS_PROTOCOL_ANTHROPIC:VS_PROTOCOL_OPENAI;
+    strcpy(c->provider.name,"custom");strcpy(c->provider.base_url,"https://gateway.test/v1");
+    strcpy(c->provider.model,anthropic?"claude-sonnet-5":"gpt-6.1-terra");
+    strcpy(c->provider.api_key,"test-key");strcpy(c->cache_key,"fixture-cache-key");
+    c->native_tools_enabled=0;c->cache_enabled=1;c->stream_empty_streak=3;
+    memcpy(c->agent_history,history,sizeof(history));
+    c->agent_history_count=(int)(sizeof(history)/sizeof(history[0]));
+    {char *out=vs_chat(c,"fixture-continue");free(out);}
+    c->agent_history_count=0;
+    memset(c->agent_history,0,sizeof(history));
+    ok=bodies_ok_since(mark,what,NULL,NULL,NULL);
+    for(i=mark;i<all_body_count;i++){
+        const char *body=all_bodies[i],*p=strstr(body,prefix),*e=strstr(body,evidence);
+        if(!p||strncmp(p+strlen(prefix),suffix,strlen(suffix))||!e||strstr(e+strlen(evidence),evidence)||
+           (!anthropic&&!strstr(body,"\"prompt_cache_key\":\"fixture-cache-key\""))){
+            fprintf(stderr,"%s: body %d did not preserve the root, reference and cacheable evidence boundary\n",what,i-mark);
+            ok=0;
+        }
+    }
+    return ok;
+}
+
 int main(void){
     VSContext c;memset(&c,0,sizeof(c));
     if(!check_openai_native_tools(&c))return 1;
@@ -207,6 +249,8 @@ int main(void){
     if(!check_openai_builtin_cache(&c))return 3;
     if(!check_slim_system_prompt(&c))return 4;
     if(!check_stream_bypass(&c))return 5;
+    if(!check_agent_evidence(&c,0))return 6;
+    if(!check_agent_evidence(&c,1))return 7;
     puts("provider request body JSON test passed");return 0;
 }
 

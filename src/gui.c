@@ -2706,6 +2706,12 @@ static void send_message(App *a)
     char *usercopy,*worker_prompt=NULL;int trace_index,flags;char info[1024];
     if(a->worker_busy){snprintf(a->status,sizeof(a->status),"Agent is already working; the window remains responsive while it finishes");return;}
     if(!a->input_len)return;
+    if(vs_workflow_matches_plan_consent(&a->ctx,a->input)){
+        a->input[0]=0;a->input_len=a->input_cursor=0;
+        selection_clear(a);slash_reset(a);
+        accept_plan_and_resume(a);
+        return;
+    }
 
     /* Workflow commands use the shared host-side state machine, never model prose. */
     if(!strcmp(a->input,"/mode auto")||!strcmp(a->input,"/mode plan")||!strcmp(a->input,"/mode manual")||!strcmp(a->input,"/mode status")){if(!strcmp(a->input,"/mode status")){snprintf(info,sizeof(info),"Execution mode: %s.",vs_workflow_mode_name(a->ctx.workflow.mode));add_message(a,UI_ROLE_ASSISTANT,info);}else{if(a->worker_busy){snprintf(a->status,sizeof(a->status),"Workflow mode cannot change during execution");return;}a->ctx.workflow.mode=!strcmp(a->input,"/mode manual")?VS_MODE_MANUAL:(!strcmp(a->input,"/mode plan")?VS_MODE_PLAN:VS_MODE_AUTO);a->ctx.workflow.action_approved=0;a->ctx.workflow.pending_request[0]=0;snprintf(info,sizeof(info),"Execution mode: %s; phase remains unchanged.",vs_workflow_mode_name(a->ctx.workflow.mode));add_message(a,UI_ROLE_ASSISTANT,info);}a->input[0]=0;a->input_len=a->input_cursor=0;selection_clear(a);slash_reset(a);return;}

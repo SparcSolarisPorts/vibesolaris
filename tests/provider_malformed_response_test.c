@@ -140,6 +140,39 @@ int main(void){
         "{\"id\":\"chatcmpl-x\",\"object\":\"chat.completion\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello from gpt\"}}]}",
         "hello from gpt","openai well-formed body");
 
+    expect_rejected(VS_PROTOCOL_OPENAI,ob,
+        "{\"error\":{\"message\":\"limit reached\",\"code\":\"context_length_exceeded\"}}",
+        "exceeds the model context limit","openai structured context rejection");
+    if(!ctx.provider_context_overflow||strcmp(last_trace_tag,"context-overflow")||stream_calls!=1||plain_calls!=1){
+        fprintf(stderr,"FAIL: OpenAI context rejection must set the flag and stop after the plain response\n");fails++;
+    }
+    /* A new request on the same context clears the previous classification. */
+    snprintf(plain_response,sizeof(plain_response),"%s",
+        "{\"choices\":[{\"message\":{\"content\":\"The prompt is too long is an example of an error string.\"}}]}");
+    {char *out=vs_chat(&ctx,"hi again");
+     if(!out||strcmp(out,"The prompt is too long is an example of an error string.")||ctx.provider_context_overflow){
+        fprintf(stderr,"FAIL: model prose must not preserve or trigger context overflow\n");fails++;
+     }
+     free(out);}
+    expect_rejected(VS_PROTOCOL_ANTHROPIC,ab,
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Prompt is too long for this model\"}}",
+        "exceeds the model context limit","anthropic direct context error message");
+    if(!ctx.provider_context_overflow||strcmp(last_trace_tag,"context-overflow")||plain_calls!=1){
+        fprintf(stderr,"FAIL: Anthropic direct context error must be classified without retry\n");fails++;
+    }
+    expect_rejected(VS_PROTOCOL_OPENAI,ob,
+        "{\"error\":{\"message\":\"overloaded\",\"metadata\":{\"code\":\"context_length_exceeded\",\"message\":\"prompt is too long\"}}}",
+        "API error","openai nested error metadata is not authoritative");
+    if(ctx.provider_context_overflow){fprintf(stderr,"FAIL: nested metadata triggered context overflow\n");fails++;}
+    expect_rejected(VS_PROTOCOL_OPENAI,ob,
+        "{\"metadata\":{\"error\":{\"code\":\"context_length_exceeded\"}}}",
+        "API error","nested error envelope is not authoritative");
+    if(ctx.provider_context_overflow){fprintf(stderr,"FAIL: nested error envelope triggered context overflow\n");fails++;}
+    expect_rejected(VS_PROTOCOL_OPENAI,ob,
+        "{\"error\":{\"code\":\"context_length_exceeded\"}",
+        "API error","truncated context error envelope");
+    if(ctx.provider_context_overflow){fprintf(stderr,"FAIL: truncated error envelope triggered context overflow\n");fails++;}
+
     if(fails){fprintf(stderr,"%d check(s) failed\n",fails);return 1;}
     printf("provider_malformed_response: all checks passed\n");
     return 0;

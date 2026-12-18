@@ -433,11 +433,13 @@ void vs_tui_compositor_end_streaming(VSTUICompositor *comp)
 }
 
 /* Read input in full-screen mode with raw terminal */
-int vs_tui_compositor_read_input(VSTUICompositor *comp, char *out, size_t cap)
+int vs_tui_compositor_read_input(VSTUICompositor *comp, char *out, size_t cap, int *submitted)
 {
     struct termios oldt, raw;
     int tty = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && tcgetattr(STDIN_FILENO, &oldt) == 0;
 
+    int truncated = 0;
+    if (submitted) *submitted = 0;
     if (!tty) {
         comp->input_buf[0] = 0;
         comp->input_len = 0;
@@ -452,7 +454,7 @@ int vs_tui_compositor_read_input(VSTUICompositor *comp, char *out, size_t cap)
     raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return 0;
 
     comp->input_buf[0] = 0;
     comp->input_len = 0;
@@ -566,12 +568,14 @@ int vs_tui_compositor_read_input(VSTUICompositor *comp, char *out, size_t cap)
                 comp->input_history_pos = 0;
             }
             snprintf(out, cap, "%s", comp->input_buf);
+            if (submitted) *submitted = !truncated && (size_t)comp->input_len < cap;
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &oldt);
             return comp->input_len > 0 ? 1 : 0;
         }
 
-        if (ch == 127 || (ch == 8 && comp->input_cursor > 0)) {
+        if (ch == 127 || ch == 8) {
             /* Backspace */
+            if (comp->input_cursor <= 0) continue;
             memmove(comp->input_buf + comp->input_cursor - 1,
                     comp->input_buf + comp->input_cursor,
                     (size_t)(comp->input_len - comp->input_cursor + 1));
@@ -591,6 +595,7 @@ int vs_tui_compositor_read_input(VSTUICompositor *comp, char *out, size_t cap)
             vs_tui_compositor_render_input(comp);
             continue;
         }
+        truncated = 1;
     }
 
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &oldt);

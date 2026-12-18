@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <time.h>
 #include <pthread.h>
@@ -337,7 +338,7 @@ static size_t tui_receive_paste(char *out,size_t cap,int *truncated)
         if(ch==endmark[0]){pending[pn++]=ch;continue;}
         if(ch=='\r')ch='\n';
         /* Never replay clipboard control sequences as terminal commands. */
-        if(ch!= '\n' && ch!='\t' && (ch<32 || ch==127))continue;
+        if(ch!= '\n' && ch!='\t' && (ch<32 || ch==127)){*truncated=1;continue;}
         if(n<cap)out[n++]=(char)ch;else *truncated=1;
     }
     return n;
@@ -375,9 +376,11 @@ static int tui_paste_clipboard_image(VSContext *c)
 static int tui_paste_clipboard_image(VSContext *c){(void)c;return -1;}
 #endif
 
-static int tui_read_line(char *buf,size_t cap)
+static int tui_read_line(char *buf,size_t cap,int *submitted)
 {
     struct termios oldt,raw;size_t len=0,cursor=0;int hist=tui_history_count;unsigned char ch,key;ssize_t rr;char draft[4096];int browsing=0,slash_selected=0,slash_dismissed=0,popup_rows=0;
+    int truncated=0;
+    *submitted=0;
     if(!isatty(STDIN_FILENO)||tcgetattr(STDIN_FILENO,&oldt)!=0){if(!fgets(buf,(int)cap,stdin))return 0;buf[strcspn(buf,"\r\n")]=0;return 1;}
     raw=oldt;raw.c_lflag&=(tcflag_t)~(ICANON|ECHO);raw.c_iflag&=(tcflag_t)~(IXON|ICRNL);raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;if(tcsetattr(STDIN_FILENO,TCSAFLUSH,&raw)!=0){if(!fgets(buf,(int)cap,stdin))return 0;buf[strcspn(buf,"\r\n")]=0;return 1;}
     fputs("\033[?2004h",stdout);fflush(stdout);
@@ -392,7 +395,7 @@ static int tui_read_line(char *buf,size_t cap)
         rr=read(STDIN_FILENO,&ch,1);if(rr<=0){if(rr<0&&errno==EINTR)continue;tui_clear_popup(popup_rows);fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);return 0;}
         if(ch=='\r'){if(!slash_dismissed&&cursor==len&&tui_slash_matches(buf,NULL,64)>0){const char *m[64];int n=tui_slash_matches(buf,m,64);if(slash_selected>=n)slash_selected=n-1;size_t z=strlen(m[slash_selected]);if(z>=cap)z=cap-1;memcpy(buf,m[slash_selected],z);buf[z]=0;len=cursor=z;slash_dismissed=1;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}tui_clear_popup(popup_rows);popup_rows=0;tui_redraw_cursor(buf,len);if(tui_composer_rows-1>tui_composer_cursor_row)printf("\033[%dB",tui_composer_rows-1-tui_composer_cursor_row);fputs("\r\n",stdout);break;}
         if(ch==4){if(len==0){tui_clear_popup(popup_rows);fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);return 0;}continue;}
-        if(ch=='\n'){if(len+1<cap){memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]='\n';len++;slash_dismissed=1;tui_redraw_cursor(buf,cursor);}else fputc('\a',stdout);continue;}
+        if(ch=='\n'){if(len+1<cap){memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]='\n';len++;slash_dismissed=1;tui_redraw_cursor(buf,cursor);}else {truncated=1;fputc('\a',stdout);}continue;}
         if(ch==127||ch==8){if(cursor){size_t prev=tui_prev_char(buf,cursor);memmove(buf+prev,buf+cursor,len-cursor+1);len-=cursor-prev;cursor=prev;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}continue;}
         if(ch==20){/* Ctrl+T: show tasks list */tui_clear_popup(popup_rows);popup_rows=0;if(tui_active_ctx){char *r=vs_task_list(&tui_active_ctx->tasks,64);if(r){cprintf(T_BOLD T_BLUE,"\nTasks\n");printf("%s\n",r);free(r);}else warnf("No tasks.\n");}else warnf("No active context.\n");{int k;for(k=1;k<tui_composer_rows;k++)fputc('\n',stdout);if(tui_composer_rows>1)printf("\033[%dA",tui_composer_rows-1);fputc('\r',stdout);}tui_composer_cursor_row=0;tui_composer_top=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
         if(ch==18){/* Ctrl+R: checkpoint rollback */tui_clear_popup(popup_rows);popup_rows=0;if(tui_active_ctx){int rc=vs_checkpoint_rollback(&tui_active_ctx->checkpoints,NULL);if(rc==0)successf("Rolled back to previous checkpoint\n");else errorf("No checkpoint to rollback\n");}else errorf("No active context.\n");{int k;for(k=1;k<tui_composer_rows;k++)fputc('\n',stdout);if(tui_composer_rows>1)printf("\033[%dA",tui_composer_rows-1);fputc('\r',stdout);}tui_composer_cursor_row=0;tui_composer_top=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
@@ -414,7 +417,7 @@ static int tui_read_line(char *buf,size_t cap)
                     }else {char discard[1];tui_receive_paste(discard,0,&trunc);trunc=1;}
                     browsing=0;slash_dismissed=1;slash_selected=0;
                     tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);
-                    if(trunc){fputc('\a',stdout);fputs("\r\n[Paste truncated: input exceeds editor capacity]\r\n",stdout);tui_composer_cursor_row=0;}
+                    if(trunc){truncated=1;fputc('\a',stdout);fputs("\r\n[Paste modified: input exceeded capacity or contained control characters]\r\n",stdout);tui_composer_cursor_row=0;}
                     continue;
                 }
                 continue;
@@ -429,9 +432,10 @@ static int tui_read_line(char *buf,size_t cap)
             }else if(key=='C'&&cursor<len){cursor=tui_next_char(buf,len,cursor);slash_dismissed=1;}else if(key=='D'&&cursor>0){cursor=tui_prev_char(buf,cursor);slash_dismissed=1;}else if(key=='H'){cursor=0;slash_dismissed=1;}else if(key=='F'){cursor=len;slash_dismissed=0;}else if(key=='3'){fd_set set;struct timeval tv;FD_ZERO(&set);FD_SET(STDIN_FILENO,&set);tv.tv_sec=0;tv.tv_usec=80000;if(select(STDIN_FILENO+1,&set,NULL,NULL,&tv)>0&&read(STDIN_FILENO,&key,1)==1&&key=='~'&&cursor<len){size_t next=tui_next_char(buf,len,cursor);memmove(buf+cursor,buf+next,len-next+1);len-=next-cursor;slash_selected=0;slash_dismissed=0;}}
             tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;
         }
-        if(ch>=32&&ch!=127){if(len+1<cap){memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]=(char)ch;len++;browsing=0;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}else fputc('\a',stdout);continue;}
+        if(ch>=32&&ch!=127){if(len+1<cap){memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]=(char)ch;len++;browsing=0;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}else {truncated=1;fputc('\a',stdout);}continue;}
+        truncated=1; /* Ignored input must not become an approval. */
     }
-    tui_clear_popup(popup_rows);fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);history_add_line(buf);return 1;
+    tui_clear_popup(popup_rows);fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);history_add_line(buf);*submitted=!truncated&&isatty(STDOUT_FILENO);return 1;
 }
 
 static int tui_choose(const char *prompt,const char *const *options,int count,char *answer,size_t cap)
@@ -719,6 +723,60 @@ static char *tui_run_agent(VSContext *c,const char *prompt,const char *heading,i
     fflush(stdout);
     pthread_mutex_unlock(&spin_mutex);
     return answer;
+}
+
+/* Collect a complete decision. Never interpret the first key of a longer reply
+   as assent, and never consume piped input as a plan selection. */
+static int tui_choose_plan(const VSContext *c)
+{
+    struct termios oldt,raw;
+    char line[128],*s,*end;
+    size_t n=0;
+    int complete=0,invalid=0;
+    unsigned char ch;
+    ssize_t got;
+    if(!isatty(STDIN_FILENO)||!isatty(STDOUT_FILENO)||tcgetattr(STDIN_FILENO,&oldt)!=0)return -1;
+    raw=oldt;
+    raw.c_lflag&=(tcflag_t)~(ICANON|ECHO);
+    raw.c_iflag&=(tcflag_t)~(IXON|ICRNL);
+    raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;
+    if(tcsetattr(STDIN_FILENO,TCSAFLUSH,&raw)!=0)return -1;
+    fputs(vs_workflow_matches_plan_consent(c,"ok")?
+          "Accept this plan? [ok/y/1 = accept, n/2 = reject, Enter/Esc = defer] ":
+          "Accept this plan? [y/1 = accept, n/2 = reject, Enter/Esc = defer] ",stdout);
+    fflush(stdout);
+    for(;;){
+        got=read(STDIN_FILENO,&ch,1);
+        if(got<0&&errno==EINTR)continue;
+        if(got!=1||ch==27||ch==4)break;
+        if(ch=='\r'||ch=='\n'){complete=1;break;}
+        if(ch==127||ch==8){if(n){--n;fputs("\b \b",stdout);fflush(stdout);}continue;}
+        if((ch<32&&ch!='\t')||ch>126||n==sizeof(line)-1){invalid=1;continue;}
+        line[n++]=(char)ch;fputc(ch,stdout);fflush(stdout);
+    }
+    tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);
+    putchar('\n');
+    if(!complete||invalid)return -1;
+    line[n]=0;
+    if(vs_workflow_matches_plan_consent(c,line))return 0;
+    s=line;while(isspace((unsigned char)*s))s++;
+    end=line+n;while(end>s&&isspace((unsigned char)end[-1]))end--;
+    if(end-s!=1)return -1;
+    if(*s=='y'||*s=='Y'||*s=='1')return 0;
+    if(*s=='n'||*s=='N'||*s=='2')return 1;
+    return -1;
+}
+
+static char *tui_accept_plan_and_resume(VSContext *c)
+{
+    char continuation[VS_ACTIVE_TASK_MAX];
+    if(vs_workflow_accept(&c->workflow)!=0)return NULL;
+    if(vs_workflow_take_pending_task(c,continuation,sizeof(continuation))!=0){
+        successf("Plan accepted; no continuation is available.\n");
+        return NULL;
+    }
+    successf("Plan accepted; continuing...\n");
+    return tui_run_agent(c,continuation,"VibeSolaris continuation",1);
 }
 
 static void print_subagents(const VSContext *c)
@@ -1091,7 +1149,8 @@ int main(int argc, char **argv)
         cprintf(T_DIM,"  Working in worktree: %s\n",c.worktree_path);
     }
     while (1) {
-        if(!has_prefill){printf("\n");tui_status(&c);tui_active_ctx=&c;if (!tui_read_line(line, sizeof(line))){tui_active_ctx=NULL;break;}tui_active_ctx=NULL;}
+        int submitted=0;
+        if(!has_prefill){printf("\n");tui_status(&c);tui_active_ctx=&c;if (!tui_read_line(line,sizeof(line),&submitted)){tui_active_ctx=NULL;break;}tui_active_ctx=NULL;}
         has_prefill=0;
         if (!strcmp(line, "/quit")) break;
         else if (!strcmp(line,"/help"))help();
@@ -1659,7 +1718,8 @@ int main(int argc, char **argv)
                         successf("Entering full-screen TUI mode. Type /tui prompt to exit.\n");
                         vs_tui_compositor_render(&comp,&c);
                         while(1){
-                            if(!vs_tui_compositor_read_input(&comp,fs_line,sizeof(fs_line)))break;
+                            int fs_submitted=0;
+                            if(!vs_tui_compositor_read_input(&comp,fs_line,sizeof(fs_line),&fs_submitted))break;
                             if(!fs_line[0])continue;
                             if(!strcmp(fs_line,"/tui prompt")||!strcmp(fs_line,"/quit")){
                                 vs_tui_compositor_shutdown(&comp);
@@ -1692,7 +1752,8 @@ int main(int argc, char **argv)
                                 vs_cancel_clear(&c);
                                 vs_set_trace_callback(&c,live_trace,NULL);
                                 vs_set_stream_callback(&c,live_stream,NULL);
-                                char *a=tui_run_agent(&c,prompt,"VibeSolaris answer",0);
+                                char *a=fs_submitted&&vs_workflow_matches_plan_consent(&c,fs_line)
+                                    ?tui_accept_plan_and_resume(&c):tui_run_agent(&c,prompt,"VibeSolaris answer",0);
                                 free(delegated);
                                 vs_tui_compositor_end_streaming(&comp);
                                 if(a){
@@ -1700,16 +1761,15 @@ int main(int argc, char **argv)
                                     free(a);
                                 }
                                 while(c.workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT){
-                                    const char *choices[]={"Yes — accept plan","No — reject plan"};
-                                    char selected[VS_NEED_USER_OPTION_MAX];int pick;
-                                    /* The ordinary selector writes to the terminal directly.  Leave
+                                    int pick;
+                                    /* The plan selector writes to the terminal directly.  Leave
                                        the alternate screen so it cannot be clipped by the
                                        compositor layout, and show the complete plan there. */
                                     vs_tui_compositor_exit(&comp);
                                     cprintf(T_BOLD T_BLUE,"Plan: %s\n",c.workflow.title);
                                     tui_plan_tree(&c.workflow);
-                                    pick=tui_choose("Accept this plan?",choices,2,selected,sizeof(selected));
-                                    if(pick==0){char continuation[VS_ACTIVE_TASK_MAX];if(vs_workflow_accept(&c.workflow)==0){if(vs_workflow_take_pending_task(&c,continuation,sizeof(continuation))==0){char *continued;tui_active_ctx=NULL;continued=tui_run_agent(&c,continuation,"VibeSolaris continuation",1);free(continued);}}}
+                                    pick=tui_choose_plan(&c);
+                                    if(pick==0)free(tui_accept_plan_and_resume(&c));
                                     else if(pick==1){vs_workflow_reject(&c.workflow);vs_workflow_clear_pending_task(&c);}
                                     vs_tui_compositor_enter(&comp);
                                     if(pick<0)break;
@@ -2305,10 +2365,19 @@ int main(int argc, char **argv)
             {
                 char *delegated=NULL;const char *prompt=line;
                 if(!strncmp(line,"/subagent ",10)){delegated=vs_subagent_request_prompt(line+10);if(delegated)prompt=delegated;}
-                a=tui_run_agent(&c,prompt,"VibeSolaris answer",0);
+                a=submitted&&vs_workflow_matches_plan_consent(&c,line)
+                    ?tui_accept_plan_and_resume(&c):tui_run_agent(&c,prompt,"VibeSolaris answer",0);
                 free(delegated);
             }
-            while(c.workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT){const char *choices[]={"Yes — accept plan","No — reject plan"};char selected[VS_NEED_USER_OPTION_MAX];int pick;cprintf(T_BOLD T_BLUE,"Plan: %s\n",c.workflow.title);tui_plan_tree(&c.workflow);pick=tui_choose("Accept this plan?",choices,2,selected,sizeof(selected));if(pick==0){char continuation[VS_ACTIVE_TASK_MAX];if(vs_workflow_accept(&c.workflow)==0){successf("Plan accepted; continuing...\n");if(vs_workflow_take_pending_task(&c,continuation,sizeof(continuation))==0){char *continued;tui_active_ctx=NULL;continued=tui_run_agent(&c,continuation,"VibeSolaris continuation",1);free(continued);}}}else if(pick==1){vs_workflow_reject(&c.workflow);vs_workflow_clear_pending_task(&c);warnf("Plan rejected.\n");}else break;}
+            while(c.workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT){
+                int pick;
+                cprintf(T_BOLD T_BLUE,"Plan: %s\n",c.workflow.title);
+                tui_plan_tree(&c.workflow);
+                pick=tui_choose_plan(&c);
+                if(pick==0)free(tui_accept_plan_and_resume(&c));
+                else if(pick==1){vs_workflow_reject(&c.workflow);vs_workflow_clear_pending_task(&c);warnf("Plan rejected.\n");}
+                else break;
+            }
             if(c.pending_question&&c.question_option_count>0){const char *choices[VS_NEED_USER_MAX_OPTIONS];char selected[VS_NEED_USER_OPTION_MAX];int qi,pick;for(qi=0;qi<c.question_option_count;qi++)choices[qi]=c.question_options[qi];pick=tui_choose(c.question,choices,c.question_option_count,selected,sizeof(selected));if(pick>=0){snprintf(line,sizeof(line),"%s",selected);has_prefill=1;c.pending_question=0;c.question_option_count=0;}else{c.pending_question=0;c.question_option_count=0;}}
             usage_status(&c);
             free(a);vs_clear_attachments(&c);vs_cancel_clear(&c);

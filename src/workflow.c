@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Unlicense */
 #include "vibesolaris.h"
+#include <ctype.h>
 #include <string.h>
 
 static int task_index(const VSTaskRecord *tasks, int count, int id)
@@ -122,6 +123,64 @@ int vs_workflow_accept(VSWorkflow *w)
             }
     }
     return 0;
+}
+
+static const char *skip_space(const char *s)
+{
+    while (isspace((unsigned char)*s)) s++;
+    return s;
+}
+
+static int starts_phrase(const char *s, const char *phrase)
+{
+    for (; *phrase; s++,phrase++) {
+        if (tolower((unsigned char)*s) != *phrase) return 0;
+    }
+    return !*s || isspace((unsigned char)*s) || strchr(",.!?;:", *s)!=NULL;
+}
+
+static int standalone_ok(const char *text)
+{
+    const char *s;
+    if (!text) return 0;
+    s=skip_space(text);
+    return (*s=='o'||*s=='O') && (s[1]=='k'||s[1]=='K') && !*skip_space(s+2);
+}
+
+int vs_workflow_matches_plan_consent(const VSContext *ctx, const char *text)
+{
+    return ctx && !ctx->subagent_depth && !ctx->subagent_parent &&
+        !ctx->pending_question && !ctx->attachment_count &&
+        ctx->workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT &&
+        ctx->workflow.revision && !ctx->workflow.accepted_revision &&
+        ctx->workflow.task_count>0 && ctx->workflow.task_count<=VS_MAX_PLAN_TASKS &&
+        (!ctx->pending_task_valid || ctx->pending_task_revision==ctx->workflow.revision) &&
+        standalone_ok(text);
+}
+
+const char *vs_workflow_shadow_route(const VSContext *ctx, const char *text)
+{
+    const char *s=skip_space(text?text:"");
+    if (ctx && ctx->pending_question) return "route=answer reason=pending-question";
+    if (ctx && ctx->workflow.phase==VS_WORKFLOW_AWAITING_ACTION)
+        return "route=unknown reason=manual-action-pending";
+    if (vs_workflow_matches_plan_consent(ctx,text)) return "route=resume reason=plan-consent-shaped";
+    if (ctx && ctx->workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT)
+        return "route=unknown reason=plan-review-pending";
+    if (ctx && vs_workflow_authorized(&ctx->workflow) &&
+        (standalone_ok(s) || starts_phrase(s,"continue") || starts_phrase(s,"resume")))
+        return "route=resume reason=accepted-plan-followup";
+    if (starts_phrase(s,"please")) s=skip_space(s+6);
+    if (starts_phrase(s,"run the tests") || starts_phrase(s,"run tests") ||
+        starts_phrase(s,"make test") || starts_phrase(s,"verify"))
+        return "route=verify reason=verification-prefix";
+    if (starts_phrase(s,"inspect") || starts_phrase(s,"review") || starts_phrase(s,"read"))
+        return "route=inspect reason=inspection-prefix";
+    if (starts_phrase(s,"implement") || starts_phrase(s,"fix") || starts_phrase(s,"refactor"))
+        return "route=modify reason=edit-prefix";
+    if (starts_phrase(s,"explain") || starts_phrase(s,"what is") || starts_phrase(s,"how does"))
+        return "route=answer reason=question-prefix";
+    return "route=unknown reason=no-clear-hint";
 }
 
 void vs_workflow_reject(VSWorkflow *w)
