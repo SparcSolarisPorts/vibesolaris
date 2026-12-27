@@ -28,7 +28,7 @@ static char *d(const char*s){size_t n=strlen(s);char*p=(char*)malloc(n+1);if(p)m
 static char *read_all(const char *p){FILE*f=fopen(p,"rb");long n;char*b;if(!f)return NULL;fseek(f,0,SEEK_END);n=ftell(f);rewind(f);b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return NULL;}if(n>0&&fread(b,1,(size_t)n,f)!=(size_t)n){fclose(f);free(b);return NULL;}b[n]=0;fclose(f);return b;}
 
 char *vs_chat(VSContext*c,const char*prompt){
-    char b[4096];const char *ev=c->agent_history_count>1?c->agent_history[c->agent_history_count-1].content:"";chats++;
+    char b[4096];const char *ev=prompt;chats++;
     if(chats==1){snprintf(b,sizeof(b),"[[VS_TOOL grep task_id=\"1\" path=\"%s\" pattern=\"needle\" case_insensitive=\"0\" context=\"0\" limit=\"20\"]]",root);return d(b);}
     if(chats==2){
         if(strstr(ev,"needle is here")&&strstr(ev,"[matches="))grep_seen=1;
@@ -44,15 +44,15 @@ char *vs_chat(VSContext*c,const char*prompt){
         /* genuinely unknown operation: preflight gate -1, must recover not die */
         return d("[[VS_TOOL frobnicate task_id=\"1\" x=\"1\"]]");}
     if(chats==6){
-        if(strstr(prompt,"Rejected:")&&strstr(prompt,"unknown operation \"frobnicate\""))recovery_unknown_seen=1;
+        if(strstr(prompt,"ERROR:")&&strstr(prompt,"unknown operation \"frobnicate\""))recovery_unknown_seen=1;
         /* truncated marker: preflight gate -8 recovery path */
         return d("I will read the file now.\n[[VS_TOOL read task_id=\"1\" path=\"x");}
     if(chats==7){
-        if(strstr(prompt,"The previous directive was truncated. Re-emit one shorter, complete directive"))recovery_trunc_seen=1;
+        if(strstr(prompt,"ERROR:")&&strstr(prompt,"truncated before its closing ]]"))recovery_trunc_seen=1;
         /* misspelled attribute: schema gate -1 with a precise diagnostic */
         return d("[[VS_TOOL read task_id=\"1\" pah=\"x\"]]");}
     if(chats==8){
-        if(strstr(prompt,"Rejected:")&&strstr(prompt,"attribute \"pah\" is not allowed for read")&&strstr(prompt,"Emit only the corrected action"))recovery_badattr_seen=1;
+        if(strstr(prompt,"ERROR:")&&strstr(prompt,"attribute \"pah\" is not allowed for read"))recovery_badattr_seen=1;
         /* host-interactive tool must return guidance, not kill the turn */
         return d("[[VS_TOOL ask_user_question task_id=\"1\" question=\"pick\" options=\"a|b\"]]");}
     if(chats==9){

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Unlicense */
 #include "vibesolaris.h"
 #include "tui_stream.h"
+#include "thread_stack.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,8 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <limits.h>
+#include <openssl/evp.h>
 
 #define T_RESET   "\033[0m"
 #define T_BOLD    "\033[1m"
@@ -36,7 +39,7 @@ static void cprintf(const char *colour,const char *fmt,...);
 static void successf(const char *fmt,...);
 static void warnf(const char *fmt,...);
 static void errorf(const char *fmt,...);
-static int tui_effort = 0; /* 0 default, 1 low, 2 medium, 3 high */
+static int tui_effort = 0; /* 0 default, 1 low through 6 ultracode */
 static int tui_output_mode = 0; /* 0 compact, 1 normal, 2 full */
 
 #define TUI_HISTORY_MAX 32
@@ -48,10 +51,45 @@ static unsigned long count_lines(const char *s)
     unsigned long n=1;if(!s||!*s)return 0;for(;*s;s++)if(*s=='\n')n++;return n;
 }
 
-static void one_line_preview(const char *s,char *out,size_t cap,size_t maxchars)
+/* Consume one UTF-8 character, substituting for malformed bytes and
+   terminal controls. Keep LF and TAB for multiline rendering. */
+static size_t tui_plain_char(const char *text,char out[4],size_t *used)
 {
-    size_t n=0;int space=0;if(!out||cap==0)return;out[0]=0;if(!s)return;
-    while(*s&&n+1<cap&&n<maxchars){unsigned char c=(unsigned char)*s++;if(c=='\n'||c=='\r'||c=='\t'||c==' '){space=1;continue;}if(space&&n&&n+1<cap)out[n++]=' ';space=0;if(c<32||c==127)c='?';out[n++]=(char)c;}out[n]=0;
+    const unsigned char *p=(const unsigned char *)text;
+    unsigned char c=p[0];
+    size_t n,i;
+    *used=1;
+    out[0]='?';
+    if(c<0x80){
+        if((c>=32&&c!=127)||c=='\n'||c=='\t')out[0]=(char)c;
+        return 1;
+    }
+    if(c<0xc2||c>0xf4)return 1;
+    n=c<0xe0?2:c<0xf0?3:4;
+    for(i=1;i<n;i++)if((p[i]&0xc0)!=0x80)return 1;
+    if((c==0xe0&&p[1]<0xa0)||(c==0xed&&p[1]>=0xa0)||
+       (c==0xf0&&p[1]<0x90)||(c==0xf4&&p[1]>=0x90))return 1;
+    *used=n;
+    if(c==0xc2&&p[1]<0xa0)return 1; /* Unicode C1 controls */
+    memcpy(out,text,n);
+    return n;
+}
+
+static void one_line_preview(const char *s,char *out,size_t cap)
+{
+    size_t n=0;
+    int space=0;
+    for(;*s;){
+        char ch[4];
+        size_t used,len;
+        if(*s=='\n'||*s=='\r'||*s=='\t'||*s==' '){space=1;s++;continue;}
+        len=tui_plain_char(s,ch,&used);
+        if(len+(space&&n?1U:0U)>=cap-n)break;
+        if(space&&n)out[n++]=' ';
+        space=0;
+        memcpy(out+n,ch,len);n+=len;s+=used;
+    }
+    out[n]=0;
 }
 
 static void tui_print_bounded(const char *,size_t,size_t);
@@ -63,19 +101,42 @@ static int tui_is_error_detail(const char *kind,const char *detail)
     return !strncmp(detail,"ERROR:",6) || strstr(detail,"\nERROR:") != NULL || strstr(detail,"malformed") != NULL;
 }
 
-static void tui_print_detail(const char *kind,const char *detail)
+/* Trace and transcript text are data, not terminal commands. */
+static void tui_print_plain(const char *text)
 {
-    if(tui_is_error_detail(kind,detail)){tui_print_bounded(detail,4096U,4096U);return;}
-    size_t bytes=detail?strlen(detail):0;unsigned long lines=count_lines(detail);char preview[320];char *q;
+    while(*text){
+        char ch[4];
+        size_t used,len=tui_plain_char(text,ch,&used);
+        fwrite(ch,1,len,stdout);
+        text+=used;
+    }
+}
+
+static void tui_print_detail(const char *kind,const char *detail,int mode,unsigned long id)
+{
+    size_t bytes=detail?strlen(detail):0;
+    char preview[221],hint[96],*q=NULL;
     if(!detail)detail="";
-    if(tui_output_mode>=2){printf("%s",detail);if(bytes&&detail[bytes-1]!='\n')putchar('\n');return;}
-    if(tui_output_mode==1 && bytes<=4096 && lines<=40){printf("%s",detail);if(bytes&&detail[bytes-1]!='\n')putchar('\n');return;}
-    if(tui_output_mode==1){q=vs_compact_text_limit(detail,4096,"TUI display compacted; use /trace full for complete output");if(q){printf("%s",q);if(*q&&q[strlen(q)-1]!='\n')putchar('\n');free(q);}return;}
-    if(bytes<=260&&lines<=3){printf("%s",detail);if(bytes&&detail[bytes-1]!='\n')putchar('\n');return;}
-    one_line_preview(detail,preview,sizeof(preview),220);
-    if(kind&&(!strcmp(kind,"model-input")||!strcmp(kind,"tool-output")||!strcmp(kind,"command-output")))
-        printf("%s%s[%lu bytes, %lu lines; display compacted]\n",preview,*preview?" ... ":"",(unsigned long)bytes,lines);
-    else printf("%s%s[%lu bytes, %lu lines]\n",preview,*preview?" ... ":"",(unsigned long)bytes,lines);
+    if(mode<2){
+        int is_error=tui_is_error_detail(kind,detail);
+        if((mode==1||is_error)&&bytes>4096){
+            snprintf(hint,sizeof(hint),"TUI display shortened; use /trace %lu for retained detail",id);
+            q=vs_compact_text_limit(detail,4096,hint);
+            if(q){detail=q;bytes=strlen(q);}
+            else goto summarize;
+        }else if(mode==0&&!is_error){
+            if(bytes>260||count_lines(detail)>3)goto summarize;
+        }
+    }
+    tui_print_plain(detail);
+    if(!bytes||detail[bytes-1]!='\n')putchar('\n');
+    free(q);
+    return;
+
+summarize:
+    one_line_preview(detail,preview,sizeof(preview));
+    printf("%s%s[%zu bytes, %lu lines; /trace %lu]\n",preview,*preview?" ... ":"",
+           bytes,count_lines(detail),id);
 }
 
 static void tui_print_bounded(const char *s,size_t compact_limit,size_t normal_limit)
@@ -90,7 +151,7 @@ static void tui_status(const VSContext *c)
     char path[128];size_t n;
     if(!c||!isatty(STDOUT_FILENO))return;
     n=strlen(c->cwd);if(n>=sizeof(path)){snprintf(path,sizeof(path),"...%s",c->cwd+n-(sizeof(path)-4));}else snprintf(path,sizeof(path),"%s",c->cwd);
-    cprintf(T_DIM,"%s   %s / %s   [%s]   effort: %s   %d attachment%s",path,c->provider.name,c->provider.model,vs_workflow_mode_name(c->workflow.mode),tui_effort==0?"default":tui_effort==1?"low":tui_effort==2?"medium":"high",c->attachment_count,c->attachment_count==1?"":"s");
+    cprintf(T_DIM,"%s   %s / %s   [%s]   effort: %s   %d attachment%s",path,c->provider.name,c->provider.model,vs_workflow_mode_name(c->workflow.mode),vs_tui_effort_name(tui_effort),c->attachment_count,c->attachment_count==1?"":"s");
     putchar('\n');
 }
 
@@ -101,7 +162,7 @@ static int history_is_sensitive(const char *s)
 }
 static void history_add_line(const char *s)
 {
-    int i;if(!s||!*s||history_is_sensitive(s))return;if(tui_history_count&& !strcmp(tui_history[tui_history_count-1],s))return;
+    int i;if(!s||!*s||strlen(s)>=sizeof(tui_history[0])||history_is_sensitive(s))return;if(tui_history_count&& !strcmp(tui_history[tui_history_count-1],s))return;
     if(tui_history_count>=TUI_HISTORY_MAX){for(i=1;i<TUI_HISTORY_MAX;i++)memcpy(tui_history[i-1],tui_history[i],sizeof(tui_history[0]));tui_history_count=TUI_HISTORY_MAX-1;}
     {size_t n=strlen(s);if(n>=sizeof(tui_history[0]))n=sizeof(tui_history[0])-1;memcpy(tui_history[tui_history_count],s,n);tui_history[tui_history_count][n]=0;}tui_history_count++;
 }
@@ -110,11 +171,10 @@ static int tui_read_escape(unsigned char *key);
 /* Repaint multiline input with terminal-width wrapping and cursor restoration.
    Erasing starts from the editor origin, which is preserved by the redraw
    algorithm rather than assuming a one-row prompt. */
-static int tui_editor_cursor_row=0;
 static int tui_editor_width(void)
 {
     struct winsize w;
-    if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&w)==0&&w.ws_col>=12)return w.ws_col;
+    if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&w)==0&&w.ws_col>0)return w.ws_col;
     return 80;
 }
 static void tui_redraw_cursor(const char *buf,size_t cursor);
@@ -139,21 +199,77 @@ static int tui_slash_matches(const char *buf,const char **out,int cap)
     return vs_tui_slash_match(buf,out,NULL,cap);
 }
 
-static void tui_clear_popup(int rows)
-{
-    int i;
-    for(i=0;i<rows;i++)fputs("\033[1B\r\033[2K",stdout);
-    if(rows)printf("\033[%dA",rows);
-}
-
 /* Bounded input composer.  The terminal owns the screen; never let a large
    paste cause terminal scrolling on every repaint.  Keep a small reserved
    viewport and paint only the visible rows using ordinary ANSI CSI sequences.
    No alternate-screen, terminal pixel API, or local clipboard dependency. */
 #define TUI_COMPOSER_MAX_ROWS 6
+#define TUI_POPUP_MAX_ROWS 6
+#define TUI_SLASH_CAP 512
 static int tui_composer_rows=0;
 static size_t tui_composer_top=0;
 static int tui_composer_cursor_row=0;
+static size_t tui_composer_cursor_col=0;
+static int tui_popup_capacity=0;
+
+static void tui_reserve_editor(void)
+{
+    struct winsize ws;
+    int h=24,k,rows;
+    if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&ws)==0&&ws.ws_row>0)h=ws.ws_row;
+    tui_composer_rows=h>10?TUI_COMPOSER_MAX_ROWS:(h>4?h-3:1);
+    tui_popup_capacity=h-tui_composer_rows-1;
+    if(tui_popup_capacity<2||tui_editor_width()<12)tui_popup_capacity=0;
+    if(tui_popup_capacity>TUI_POPUP_MAX_ROWS+1)tui_popup_capacity=TUI_POPUP_MAX_ROWS+1;
+    rows=tui_composer_rows+tui_popup_capacity;
+    tui_composer_top=0;
+    tui_composer_cursor_row=0;
+    tui_composer_cursor_col=0;
+    for(k=1;k<rows;k++)fputs("\r\n",stdout);
+    if(rows>1)printf("\033[%dA",rows-1);
+    fputc('\r',stdout);
+}
+
+static void tui_popup_begin(void)
+{
+    printf("\033[%dB\r",tui_composer_rows-tui_composer_cursor_row);
+}
+
+static void tui_popup_end(int rows)
+{
+    printf("\033[%dA\r",tui_composer_rows-tui_composer_cursor_row+rows-1);
+    if(tui_composer_cursor_col)printf("\033[%zuC",tui_composer_cursor_col);
+}
+
+static void tui_clear_popup(int rows)
+{
+    int i;
+    if(!rows)return;
+    tui_popup_begin();
+    for(i=0;i<rows;i++){
+        if(i)fputs("\033[1B\r",stdout);
+        fputs("\033[2K",stdout);
+    }
+    tui_popup_end(rows);
+}
+static void tui_erase_lines_from_top(int rows)
+{
+    int i;
+    if(rows<=0)return;
+    printf("\033[%dA",rows);fputc('\r',stdout);
+    for(i=0;i<rows;i++){fputs("\033[2K",stdout);if(i+1<rows)fputs("\033[1B",stdout);}
+    if(rows>1)printf("\033[%dA",rows-1);
+    fputc('\r',stdout);
+}
+
+static void tui_clear_composer_view(void)
+{
+    int er;
+    if(tui_composer_cursor_row>0)printf("\033[%dA",tui_composer_cursor_row);
+    for(er=0;er<tui_composer_rows;er++){fputs("\r\033[2K",stdout);if(er+1<tui_composer_rows)fputs("\033[1B",stdout);}
+    if(tui_composer_rows>1)printf("\033[%dA",tui_composer_rows-1);
+    fputc('\r',stdout);
+}
 static size_t tui_visual_rows(const char *buf,size_t end,size_t *cursor_row,size_t *cursor_col)
 {
     size_t i,row=0,col=2;
@@ -171,7 +287,7 @@ static size_t tui_visual_rows(const char *buf,size_t end,size_t *cursor_row,size
     if(cursor_col)*cursor_col=col;
     return row+1;
 }
-static void tui_redraw_cursor(const char *buf,size_t cursor)
+static void tui_paint_cursor(const char *buf,size_t cursor)
 {
     size_t len=buf?strlen(buf):0,cr=0,cc=0,total,top,row=0,col=2,i,painted=0;
     size_t width=(size_t)tui_editor_width();
@@ -220,76 +336,311 @@ static void tui_redraw_cursor(const char *buf,size_t cursor)
     fputc('\r',stdout);
     if(cc)printf("\033[%luC",(unsigned long)cc);
     tui_composer_cursor_row=(int)(cr-top);
+    tui_composer_cursor_col=cc;
     fflush(stdout);
 }
-/* Dropdown completion popup for slash commands, painted directly below the
-   reserved composer viewport.  Pure 7-bit ANSI CSI sequences (\r\n, \033[2K,
-   \033[nA, SGR colours through cprintf): safe over SSH, tmux, and old
-   terminals, and never writes into the auto-wrap last column.  Rows beyond
-   the window are reachable with Up/Down via a sliding offset. */
-#define TUI_POPUP_MAX_ROWS 6
+/* Keep pasted bytes in the input buffer. These ranges only affect editing
+   and display, so literal text that looks like a label stays literal. */
+#define TUI_PASTE_MAX 128
+typedef struct { size_t start,end; } TuiPasteSpan;
+static TuiPasteSpan tui_pastes[TUI_PASTE_MAX];
+static size_t tui_paste_count;
+
+static void tui_paste_edit(size_t start,size_t end,size_t added)
+{
+    size_t i,n=0;
+    for(i=0;i<tui_paste_count;i++){
+        TuiPasteSpan span=tui_pastes[i];
+        if(span.end<=start){tui_pastes[n++]=span;continue;}
+        if(span.start<end)continue;
+        span.start=span.start-(end-start)+added;
+        span.end=span.end-(end-start)+added;
+        tui_pastes[n++]=span;
+    }
+    tui_paste_count=n;
+}
+
+static void tui_paste_add(size_t start,size_t end)
+{
+    size_t i=0;
+    if(tui_paste_count==TUI_PASTE_MAX)return;
+    while(i<tui_paste_count&&tui_pastes[i].start<start)i++;
+    memmove(tui_pastes+i+1,tui_pastes+i,(tui_paste_count-i)*sizeof(*tui_pastes));
+    tui_pastes[i]=(TuiPasteSpan){start,end};
+    tui_paste_count++;
+}
+
+static size_t tui_paste_step(size_t cursor,size_t next)
+{
+    size_t i;
+    for(i=0;i<tui_paste_count;i++){
+        TuiPasteSpan span=tui_pastes[i];
+        if(next<cursor&&next>=span.start&&next<span.end)return span.start;
+        if(next>cursor&&next>span.start&&next<=span.end)return span.end;
+    }
+    return next;
+}
+
+static void tui_redraw_cursor(const char *buf,size_t cursor)
+{
+    size_t i,src=0,dst=0,view_cursor=cursor,len;
+    char *view;
+    if(!tui_paste_count){tui_paint_cursor(buf,cursor);return;}
+    len=strlen(buf);
+    view=malloc(len+1+tui_paste_count*64);
+    if(!view){tui_paint_cursor(buf,cursor);return;}
+    for(i=0;i<tui_paste_count;i++){
+        TuiPasteSpan span=tui_pastes[i];
+        size_t label;
+        memcpy(view+dst,buf+src,span.start-src);
+        dst+=span.start-src;
+        label=(size_t)snprintf(view+dst,64,"[Pasted text: %zu bytes]",span.end-span.start);
+        if(cursor>=span.end)view_cursor=view_cursor-(span.end-span.start)+label;
+        dst+=label;
+        src=span.end;
+    }
+    memcpy(view+dst,buf+src,len-src+1);
+    tui_paint_cursor(view,view_cursor);
+    free(view);
+}
+/* Paint only in reserved rows, without advancing the scrollback. */
 static void tui_popup_text(const char *s,int limit)
 {
-    int col=0;const unsigned char *p=(const unsigned char *)(s?s:"");
-    while(*p&&col<limit){
-        if(*p=='\n'||*p=='\r')break;
-        if((*p&0xc0)!=0x80||col+1<limit){fputc(*p,stdout);col+=((*p&0xc0)!=0x80)?1:0;}
-        p++;
+    size_t n;
+    if(limit<=0)return;
+    n=strcspn(s,"\r\n");
+    if(n>(size_t)limit){
+        n=(size_t)limit;
+        while(n&&((unsigned char)s[n]&0xc0)==0x80)n--;
     }
+    fwrite(s,1,n,stdout);
 }
-static int tui_popup_row(const char *name,const char *desc,int selected,int namew,int limit)
+
+static void tui_popup_row(const char *name,const char *desc,int selected,int namew,int limit)
 {
-    int col=0;
-    cprintf(selected?T_BOLD T_CYAN:T_CYAN,selected?"> ":"  ");col+=2;
-    tui_popup_text(name,limit-col);col+=(int)strlen(name?name:"");
+    int col=2+(int)strlen(name);
+    cprintf(selected?T_BOLD T_CYAN:T_CYAN,selected?"> ":"  ");
+    tui_popup_text(name,limit-2);
     while(col<namew+2&&col<limit){fputc(' ',stdout);col++;}
     if(tui_colour)fputs(T_DIM,stdout);
-    if(desc&&*desc&&col<limit){tui_popup_text(desc,limit-col);col+=(int)strlen(desc);}
+    tui_popup_text(desc,limit-col);
     if(tui_colour)fputs(T_RESET,stdout);
-    fputc('\n',stdout);
-    return col;
 }
+
+static int tui_mouse_mode=-1; /* -1 auto, 0 off, 1 on */
+static int tui_mouse_active=0;
+
+static int tui_mouse_supported(void)
+{
+    const char *term=getenv("TERM");
+    if(!isatty(STDIN_FILENO)||!isatty(STDOUT_FILENO))return 0;
+    if(!term||!term[0]||!strcmp(term,"dumb")||!strcmp(term,"unknown"))return 0;
+    return 1;
+}
+
+static int tui_mouse_prompt_wanted(void)
+{
+    return tui_mouse_mode==1&&tui_mouse_supported();
+}
+
+static void tui_mouse_disable(void)
+{
+    if(!tui_mouse_active)return;
+    fputs(VS_TUI_MOUSE_DISABLE_SEQ,stdout);
+    fflush(stdout);
+    tui_mouse_active=0;
+}
+
+static void tui_mouse_enable(void)
+{
+    static int cleanup_registered=0;
+    if(tui_mouse_active)return;
+    if(!cleanup_registered){atexit(tui_mouse_disable);cleanup_registered=1;}
+    fputs(VS_TUI_MOUSE_ENABLE_SEQ,stdout);
+    fflush(stdout);
+    tui_mouse_active=1;
+}
+
+static void tui_dropdown_mouse_sync(int dropdown_visible)
+{
+    if(tui_mouse_mode==0){if(tui_mouse_active)tui_mouse_disable();return;}
+    if(tui_mouse_prompt_wanted()||dropdown_visible){if(tui_mouse_supported())tui_mouse_enable();return;}
+    tui_mouse_disable();
+}
+
+static void tui_mouse_load_saved(void)
+{
+    const char *env=getenv("VS_TUI_MOUSE");
+    if(env&&env[0]){
+        int m=vs_tui_mouse_mode_parse(env);
+        if(m!=-2){tui_mouse_mode=m;return;}
+    }
+    tui_mouse_mode=vs_tui_mouse_mode_load_file(NULL);
+}
+
+static void tui_colour_load_saved(void)
+{
+    char val[64];int m;
+    if(vs_tui_pref_load(NULL,"colour",val,sizeof(val))==0){
+        m=vs_tui_colour_mode_parse(val);
+        if(m!=-2)tui_colour_mode=m;
+    }
+}
+
+static void tui_workflow_prefs_load_saved(VSContext *c)
+{
+    char val[64];int m;
+    if(c&&vs_tui_pref_load(NULL,"mode",val,sizeof(val))==0){
+        m=vs_tui_exec_mode_parse(val);
+        if(m>=0)c->workflow.mode=(VSExecutionMode)m;
+    }
+    /* Connection and reasoning preferences come from shared initialization.
+     * Do not let stale TUI-only effort override a setting saved by the GUI. */
+    if(c)tui_effort=c->effort;
+}
+
+static unsigned char tui_in_pb[128];
+static int tui_in_pb_pos=0,tui_in_pb_n=0;
+
+static int tui_in_getc_wait(long usec)
+{
+    unsigned char b;fd_set set;struct timeval tv;
+    if(tui_in_pb_n>0){b=tui_in_pb[tui_in_pb_pos];tui_in_pb_pos=(tui_in_pb_pos+1)%128;tui_in_pb_n--;return b;}
+    if(usec<0)return read(STDIN_FILENO,&b,1)==1?(int)b:-1;
+    FD_ZERO(&set);FD_SET(STDIN_FILENO,&set);tv.tv_sec=usec/1000000;tv.tv_usec=usec%1000000;
+    if(select(STDIN_FILENO+1,&set,NULL,NULL,&tv)<=0)return -1;
+    return read(STDIN_FILENO,&b,1)==1?(int)b:-1;
+}
+
+static void tui_in_ungetc_bytes(const unsigned char *bytes,int n)
+{
+    int i;for(i=n-1;i>=0;i--){if(tui_in_pb_n>=128)break;tui_in_pb_pos=(tui_in_pb_pos+127)%128;tui_in_pb[tui_in_pb_pos]=bytes[i];tui_in_pb_n++;}
+}
+
+/* Query terminal cursor row via DSR.  Any interleaved non-DSR keystrokes or
+ * mouse sequences are pushed back in exact order so nothing typed is lost. */
+static long tui_now_ms(void)
+{
+    struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (long)ts.tv_sec*1000L+ts.tv_nsec/1000000L;
+}
+
+static int tui_query_cursor_row(void)
+{
+    unsigned char q[32];int n=0,row=-1,col=-1;char str[33];int got;long deadline;
+    if(!isatty(STDIN_FILENO))return -1;
+    fputs("\033[6n",stdout);fflush(stdout);
+    deadline=tui_now_ms()+500;
+    while(n<31){
+        long rem=(deadline-tui_now_ms())*1000L;
+        if(rem<=0)break;
+        got=tui_in_getc_wait(rem>200000L?200000L:rem);
+        if(got<0)continue;
+        q[n++]=(unsigned char)got;
+        if(got=='R')break;
+    }
+    if(n>0){
+        memcpy(str,q,(size_t)n);str[n]=0;
+        if(n>=4&&str[0]==27&&str[1]=='['&&str[n-1]=='R'&&sscanf(str,"\033[%d;%dR",&row,&col)==2&&col>0){return row;}
+        tui_in_ungetc_bytes(q,n);
+    }
+    return -1;
+}
+
 static void tui_redraw_editor(const char *buf,size_t cursor,int selected,int dismissed,int *old_rows)
 {
-    const char *names[64],*descs[64];
-    int n,show,offset,rows,i,namew=0,limit,width=tui_editor_width();
-    size_t len=buf?strlen(buf):0;
-    if(old_rows&&*old_rows>0)tui_clear_popup(*old_rows);
-    if(old_rows)*old_rows=0;
+    const char *names[TUI_SLASH_CAP],*descs[TUI_SLASH_CAP];
+    int n,show,offset,i,namew=1,limit=tui_editor_width()-1;
+    size_t len=strlen(buf);
+    tui_clear_popup(*old_rows);
+    *old_rows=0;
     tui_redraw_cursor(buf,cursor);
-    if(dismissed||cursor!=len||len==0||buf[0]!='/')return;
-    n=vs_tui_slash_match(buf,names,descs,64);
+    if(!tui_popup_capacity||limit<11||tui_paste_count||dismissed||cursor!=len||buf[0]!='/'){tui_dropdown_mouse_sync(0);return;}
+    n=vs_tui_slash_match(buf,names,descs,TUI_SLASH_CAP);
     if(n<=0)return;
-    if(selected<0)selected=0;if(selected>=n)selected=n-1;
-    show=n<TUI_POPUP_MAX_ROWS?n:TUI_POPUP_MAX_ROWS;
+    if(selected<0)selected=0;
+    if(selected>=n)selected=n-1;
+    show=n<tui_popup_capacity?n:tui_popup_capacity-1;
     offset=selected>=show?selected-show+1:0;
-    if(offset>n-show)offset=n-show;
-    if(offset<0)offset=0;
-    for(i=0;i<show;i++){int w=(int)strlen(names[offset+i]);if(w>namew)namew=w;}
-    limit=width>1?width-1:1;
-    /* Each popup row starts on a fresh line below the composer; the screen may
-       scroll at the bottom edge, which is harmless scrollback. */
-    rows=0;
     for(i=0;i<show;i++){
-        fputs("\r\n\033[2K",stdout);
-        tui_popup_row(names[offset+i],descs[offset+i],offset+i==selected,namew,limit);
-        rows++;
+        int w=(int)strlen(names[offset+i])+1;
+        if(w>namew)namew=w;
     }
-    fputs("\r\n\033[2K",stdout);
+    tui_popup_begin();
+    for(i=0;i<show;i++){
+        if(i)fputs("\033[1B\r",stdout);
+        tui_popup_row(names[offset+i],descs[offset+i],offset+i==selected,namew,limit);
+    }
+    fputs("\033[1B\r",stdout);
     if(tui_colour)fputs(T_DIM,stdout);
-    if(n>show)printf("  %d more - ",n-show);
-    fputs("Up/Down choose - Enter run - Tab complete - Esc close",stdout);
+    tui_popup_text("  Click/Up-Down choose - Enter select - Tab complete - Esc close",limit);
     if(tui_colour)fputs(T_RESET,stdout);
-    rows++;
-    if(rows)printf("\033[%dA",rows);
-    if(old_rows)*old_rows=rows;
+    *old_rows=show+1;
+    tui_popup_end(*old_rows);
+    tui_dropdown_mouse_sync(1);
     fflush(stdout);
 }
+static int tui_read_byte_wait(unsigned char *b,long usec)
+{
+    int c=tui_in_getc_wait(usec);if(c<0)return 0;*b=(unsigned char)c;return 1;
+}
+
+static int tui_mouse_pending=0;
+static VSTUIMouseEvent tui_mouse_ev;
+
 static int tui_read_escape(unsigned char *key)
 {
-    fd_set set;struct timeval tv;unsigned char a,b;ssize_t n;FD_ZERO(&set);FD_SET(STDIN_FILENO,&set);tv.tv_sec=0;tv.tv_usec=80000;if(select(STDIN_FILENO+1,&set,NULL,NULL,&tv)<=0)return 0;
-    n=read(STDIN_FILENO,&a,1);if(n!=1||a!='[')return 0;FD_ZERO(&set);FD_SET(STDIN_FILENO,&set);tv.tv_sec=0;tv.tv_usec=80000;if(select(STDIN_FILENO+1,&set,NULL,NULL,&tv)<=0)return 0;
-    n=read(STDIN_FILENO,&b,1);if(n!=1)return 0;*key=b;return 1;
+    unsigned char a,b;
+    if(!tui_read_byte_wait(&a,80000))return 0;
+    if(a!='[')return 0;
+    if(!tui_read_byte_wait(&b,80000))return 0;
+    if(b>='0'&&b<='9'){
+        /* Peek next byte: ';' means DSR cursor report (ESC[r;cR) or modified
+           arrow key (ESC[1;5A) - consume whole CSI so parameters never type
+           into the prompt. '~' is Delete/Home/etc handled by caller. */
+        unsigned char c2,rest[32];size_t rn=0;
+        if(tui_read_byte_wait(&c2,80000)){
+            if(c2==';'){
+                unsigned char fin=c2;
+                rest[rn++]=c2;
+                while(rn<sizeof(rest)){
+                    if(!tui_read_byte_wait(&c2,80000))break;
+                    rest[rn++]=c2;
+                    fin=c2;
+                    if(c2>=0x40&&c2<=0x7e)break; /* CSI final byte */
+                }
+                (void)fin;
+                *key=0;return 1; /* swallowed cleanly, ignored by caller */
+            }
+            tui_in_ungetc_bytes(&c2,1);
+        }
+    }
+    if(b=='<'){ /* SGR mouse: ESC [ < b ; x ; y M/m */
+        char mbuf[40];size_t mi=0;unsigned char c;int ok=0;
+        mbuf[mi++]='<';
+        while(mi<sizeof(mbuf)-1){
+            if(!tui_read_byte_wait(&c,80000))break;
+            mbuf[mi++]=(char)c;
+            if(c=='M'||c=='m'){ok=1;break;}
+        }
+        mbuf[mi]=0;
+        tui_mouse_pending=(tui_mouse_mode!=0)&&ok&&vs_tui_mouse_parse_sgr(mbuf,mi,&tui_mouse_ev);
+        *key=tui_mouse_pending?'<':0;return 1;
+    }
+    if(b=='M'){ /* legacy X10 mouse: ESC [ M cb cx cy (terminals without 1006) */
+        unsigned char cb,cx,cy;int code;
+        if(!tui_read_byte_wait(&cb,80000)||!tui_read_byte_wait(&cx,80000)||!tui_read_byte_wait(&cy,80000)){tui_mouse_pending=0;*key='<';return 1;}
+        if(tui_mouse_mode==0){tui_mouse_pending=0;*key=0;return 1;}
+        code=(int)cb-32;
+        if(code<0)code=0;
+        tui_mouse_ev.button=(code&64)?((code&1)?65:64):(code&3);
+        tui_mouse_ev.press=(tui_mouse_ev.button>=64)?1:((code&3)==3?0:1);
+        tui_mouse_ev.shift=(code&4)?1:0;
+        tui_mouse_ev.x=(int)cx-32;if(tui_mouse_ev.x<1)tui_mouse_ev.x=1;
+        tui_mouse_ev.y=(int)cy-32;if(tui_mouse_ev.y<1)tui_mouse_ev.y=1;
+        tui_mouse_pending=1;*key='<';return 1;
+    }
+    *key=b;return 1;
 }
 static size_t tui_prev_char(const char *s,size_t pos){if(!pos)return 0;pos--;while(pos>0&&(((unsigned char)s[pos]&0xc0)==0x80))pos--;return pos;}
 static size_t tui_next_char(const char *s,size_t len,size_t pos){if(pos>=len)return len;pos++;while(pos<len&&(((unsigned char)s[pos]&0xc0)==0x80))pos++;return pos;}
@@ -301,8 +652,14 @@ static void tui_complete_path(char *buf,size_t cap,size_t *len,size_t *cursor)
     while(begin&&buf[begin-1]!=' '&&buf[begin-1]!='\n'&&buf[begin-1]!='\t')begin--;
     plen=*cursor-begin;if(!plen||plen>=sizeof(path))return;
     memcpy(path,buf+begin,plen);path[plen]=0;
-    {char *slash=strrchr(path,'/');if(slash){size_t n=(size_t)(slash-path)+1;memcpy(prefix,slash+1,strlen(slash+1)+1);slash[1]=0;}else {strcpy(prefix,path);strcpy(path,"./");}}
-    if(strlen(prefix)>=sizeof(prefix))return;
+    {
+        char *slash=strrchr(path,'/');
+        const char *name=slash?slash+1:path;
+        size_t n=strlen(name);
+        if(n>=sizeof(prefix))return;
+        memcpy(prefix,name,n+1);
+        if(slash)slash[1]=0;else strcpy(path,"./");
+    }
     dp=opendir(path);if(!dp)return;best[0]=0;
     while((e=readdir(dp))){if(strncmp(e->d_name,prefix,strlen(prefix)))continue;
         if(!matches)snprintf(best,sizeof(best),"%s",e->d_name);
@@ -323,19 +680,23 @@ static void tui_complete_path(char *buf,size_t cap,size_t *len,size_t *cursor)
 static size_t tui_receive_paste(char *out,size_t cap,int *truncated)
 {
     static const unsigned char endmark[]={27,'[','2','0','1','~'};
-    unsigned char pending[sizeof(endmark)],ch;
+    unsigned char ch;
     size_t n=0,pn=0,k;
+    int after_cr=0;
     *truncated=0;
     for(;;){
         ssize_t got=read(STDIN_FILENO,&ch,1);
         if(got<0&&errno==EINTR)continue;
-        if(got!=1)break;
-        if(ch==endmark[pn]){pending[pn++]=ch;if(pn==sizeof(endmark))break;continue;}
-        for(k=0;k<pn;k++){
-            if(n<cap)out[n++]=(char)pending[k];else *truncated=1;
+        if(got!=1){*truncated=1;break;}
+        if(ch=='\n'&&after_cr){after_cr=0;continue;}
+        after_cr=(ch=='\r');
+        if(ch==endmark[pn]){if(++pn==sizeof(endmark))break;continue;}
+        if(pn)*truncated=1; /* Drop the unmatched ESC, not its printable suffix. */
+        for(k=1;k<pn;k++){
+            if(n<cap)out[n++]=(char)endmark[k];else *truncated=1;
         }
         pn=0;
-        if(ch==endmark[0]){pending[pn++]=ch;continue;}
+        if(ch==endmark[0]){pn=1;continue;}
         if(ch=='\r')ch='\n';
         /* Never replay clipboard control sequences as terminal commands. */
         if(ch!= '\n' && ch!='\t' && (ch<32 || ch==127)){*truncated=1;continue;}
@@ -343,7 +704,71 @@ static size_t tui_receive_paste(char *out,size_t cap,int *truncated)
     }
     return n;
 }
+/* Only a complete list of explicit absolute paths/local file URIs is an
+   attachment paste. Mixed prose, remote URLs and malformed lists stay text.
+   Validate every entry before changing the pending attachment list. */
+static int tui_paste_files(VSContext *c,const char *text,size_t len)
+{
+    char (*paths)[VS_MAX_PATH];
+    size_t pos=0,n=0,j,k;
+    int old_count,result=0;
+    if(!c||!text||!len||len>64U*1024U||memchr(text,0,len))return 0;
+    paths=calloc(VS_MAX_ATTACH,sizeof(*paths));
+    if(!paths)return 0;
+    while(pos<len){
+        size_t start=pos,end;int uri=0;
+        struct stat st;
+        while(pos<len&&text[pos]!='\n'&&text[pos]!='\r')pos++;
+        end=pos;while(pos<len&&(text[pos]=='\n'||text[pos]=='\r'))pos++;
+        if(start==end)continue;
+        if(text[start]=='#')continue; /* text/uri-list comment */
+        if(n==VS_MAX_ATTACH)goto done;
+        if(end-start>=7&&!memcmp(text+start,"file://",7)){
+            start+=7;uri=1;
+            if(end-start>=10&&!memcmp(text+start,"localhost/",10))start+=9;
+        }
+        if(start==end||text[start]!='/')goto done;
+        for(j=start,k=0;j<end;j++){
+            unsigned char ch=(unsigned char)text[j];
+            if(uri&&ch=='%'){
+                unsigned value=0;size_t h;
+                if(j+2>=end)goto done;
+                for(h=1;h<=2;h++){
+                    unsigned char x=(unsigned char)text[j+h];
+                    if(x>='0'&&x<='9')value=value*16+x-'0';
+                    else if(x>='a'&&x<='f')value=value*16+x-'a'+10;
+                    else if(x>='A'&&x<='F')value=value*16+x-'A'+10;
+                    else goto done;
+                }
+                ch=(unsigned char)value;j+=2;
+            }else if(uri&&(ch=='?'||ch=='#'))goto done;
+            if(ch<32||ch==127||k+1>=VS_MAX_PATH)goto done;
+            paths[n][k++]=(char)ch;
+        }
+        paths[n][k]=0;
+        if(stat(paths[n],&st)!=0||!S_ISREG(st.st_mode)||access(paths[n],R_OK)!=0)goto done;
+        n++;
+    }
+    if(!n)goto done;
+    old_count=c->attachment_count;
+    for(j=0;j<n;j++)if(vs_attach(c,paths[j])!=0){c->attachment_count=old_count;goto done;}
+    result=1;
+done:
+    free(paths);return result;
+}
+
 #ifdef __APPLE__
+/* Keep image files alive while attached, then reap them on the next image
+   paste or process exit. Never remove user-owned pasted files. */
+static char tui_clipboard_temps[VS_MAX_ATTACH][512];
+static void tui_clipboard_cleanup(void)
+{
+    int i;for(i=0;i<VS_MAX_ATTACH;i++)if(tui_clipboard_temps[i][0]){
+        char *slash;unlink(tui_clipboard_temps[i]);
+        slash=strrchr(tui_clipboard_temps[i],'/');if(slash){*slash=0;rmdir(tui_clipboard_temps[i]);}
+        tui_clipboard_temps[i][0]=0;
+    }
+}
 /* macOS Terminal does not transmit clipboard images through stdin.  Save a
    clipboard PNG to a private temp folder and use the existing attachment API. */
 static int tui_paste_clipboard_image(VSContext *c)
@@ -352,6 +777,7 @@ static int tui_paste_clipboard_image(VSContext *c)
         "on run argv\n"
         "set targetPath to POSIX file (item 1 of argv)\n"
         "set imageData to the clipboard as «class PNGf»\n"
+        "if (length of imageData) > 20971520 then error \"Clipboard image exceeds 20 MiB\"\n"
         "set outFile to open for access targetPath with write permission\n"
         "try\n"
         "set eof outFile to 0\n"
@@ -362,90 +788,358 @@ static int tui_paste_clipboard_image(VSContext *c)
         "error errMsg\n"
         "end try\nend run";
     char dir[]="/tmp/vibesolaris-paste-XXXXXX",path[512];
-    pid_t pid;int status=0;
-    if(!c||!mkdtemp(dir))return -1;
+    pid_t pid;int status=0,slot=-1,i,j;static int registered;
+    if(!c||c->attachment_count>=VS_MAX_ATTACH)return -1;
+    if(!registered){if(atexit(tui_clipboard_cleanup)!=0)return -1;registered=1;}
+    for(i=0;i<VS_MAX_ATTACH;i++){
+        if(tui_clipboard_temps[i][0]){
+            for(j=0;j<c->attachment_count;j++)if(!strcmp(c->attachments[j].path,tui_clipboard_temps[i]))break;
+            if(j==c->attachment_count){char *slash;unlink(tui_clipboard_temps[i]);slash=strrchr(tui_clipboard_temps[i],'/');if(slash){*slash=0;rmdir(tui_clipboard_temps[i]);}tui_clipboard_temps[i][0]=0;}
+        }
+        if(!tui_clipboard_temps[i][0])slot=i;
+    }
+    if(slot<0||!mkdtemp(dir))return -1;
     snprintf(path,sizeof(path),"%s/image.png",dir);
     pid=fork();
     if(pid==0){execlp("osascript","osascript","-e",script,path,(char*)NULL);_exit(127);}
     if(pid<0){rmdir(dir);return -1;}
     while(waitpid(pid,&status,0)<0){if(errno!=EINTR){rmdir(dir);return -1;}}
-    if(!WIFEXITED(status)||WEXITSTATUS(status)!=0||vs_attach(c,path)!=0){unlink(path);rmdir(dir);return -1;}
+    {struct stat st;
+        if(!WIFEXITED(status)||WEXITSTATUS(status)!=0||
+           lstat(path,&st)!=0||!S_ISREG(st.st_mode)||st.st_size<=0||
+           st.st_size>20*1024*1024||vs_attach(c,path)!=0){
+            unlink(path);rmdir(dir);return -1;
+        }
+    }
+    snprintf(tui_clipboard_temps[slot],sizeof(tui_clipboard_temps[slot]),"%s",path);
     return 0;
 }
 #else
 static int tui_paste_clipboard_image(VSContext *c){(void)c;return -1;}
 #endif
 
+static void tui_mouse_clear_menu(int top_r,int rows)
+{
+    int r;for(r=top_r;r<top_r+rows;r++)printf("\033[%d;1H\033[2K",r);
+    fflush(stdout);
+}
+
+/* Interactive picker for recent submitted messages.  Uses absolute screen
+ * coordinates for the overlay so mouse clicks map exactly to item rows without
+ * needing terminal cursor-position queries (works over SSH and old terminals).
+ * Left-click an item to expand it immediately; click outside or Esc to cancel. */
+static void tui_open_expand_picker(char *buf,size_t cursor,int slash_selected,int slash_dismissed,int *popup_rows_p)
+{
+    int total=vs_tui_submitted_count();
+    if(total<1){fputc('\a',stdout);fflush(stdout);return;}
+    {
+        int count=total>9?9:total,sel=0,done=0,chosen=-1,r,menu_rows=count+2,top_r;
+        struct winsize ws;int h=24;
+        int indices[9];char labels[9][256];
+        struct termios oldt,raw;int have_term=tcgetattr(STDIN_FILENO,&oldt)==0;
+        int want_prompt_mouse=tui_mouse_prompt_wanted();
+        if(have_term){raw=oldt;raw.c_lflag&=(tcflag_t)~(ICANON|ECHO|IEXTEN);raw.c_iflag&=(tcflag_t)~(IXON|IXOFF|ICRNL);raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;tcsetattr(STDIN_FILENO,TCSANOW,&raw);}
+        for(r=0;r<count;r++){indices[r]=total-r;vs_tui_submitted_label(indices[r],labels[r],sizeof(labels[r]));}
+        if(popup_rows_p){tui_clear_popup(*popup_rows_p);*popup_rows_p=0;}
+        fputs("\0337",stdout);fflush(stdout); /* DECSC: save composer cursor before viewport clear */
+        if(buf)tui_clear_composer_view();
+        if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&ws)==0&&ws.ws_row>0)h=ws.ws_row;
+        top_r=h-menu_rows-1;if(top_r<1)top_r=1;
+        if(tui_mouse_mode!=0)tui_mouse_enable();
+        while(!done){
+            int k;
+            /* Draw every row by absolute address so wrapping never drifts. */
+            printf("\033[%d;1H\033[2K",top_r);
+            if(tui_colour)fputs(T_BOLD T_BLUE,stdout);
+            fputs("Expand a recent message (click item, or 1-9 / Up/Down + Enter; Esc cancels)",stdout);
+            if(tui_colour)fputs(T_RESET,stdout);
+            for(k=0;k<count;k++){
+                printf("\033[%d;1H\033[2K",top_r+1+k);
+                if(k==sel){if(tui_colour)fputs(T_BOLD T_CYAN,stdout);printf("  > %s",labels[k]);if(tui_colour)fputs(T_RESET,stdout);}
+                else printf("    %s",labels[k]);
+            }
+            printf("\033[%d;1H\033[2K",top_r+count+1);
+            if(tui_colour)fputs(T_DIM,stdout);
+            fputs("Click outside this box to close without changing your draft.",stdout);
+            if(tui_colour)fputs(T_RESET,stdout);
+            fflush(stdout);
+            {
+                unsigned char ch;int redraw=1;
+                if(read(STDIN_FILENO,&ch,1)!=1){done=1;chosen=-1;break;}
+                if(ch==27){
+                    unsigned char key;
+                    if(!tui_read_escape(&key)){done=1;chosen=-1;break;}
+                    if(tui_mouse_pending){
+                        VSTUIMouseEvent ev=tui_mouse_ev;tui_mouse_pending=0;redraw=1;
+                        if(ev.button==64){if(sel>0)sel--;}
+                        else if(ev.button==65){if(sel<count-1)sel++;}
+                        else if(ev.press&&ev.button==0){
+                            int rowidx=ev.y-(top_r+1);
+                            if(rowidx>=0&&rowidx<count){chosen=indices[rowidx];done=1;}
+                            else if(ev.y<top_r||ev.y>top_r+menu_rows-1){chosen=-1;done=1;}
+                            else redraw=0;
+                        }
+                    }else if(key=='A'&&sel>0)sel--;
+                    else if(key=='B'&&sel<count-1)sel++;
+                }else if(ch=='\r'||ch=='\n'){chosen=indices[sel];done=1;}
+                else if(ch>='1'&&ch<='9'&&(ch-'1')<count){chosen=indices[ch-'1'];done=1;}
+                else if(ch==3||ch==4){done=1;chosen=-1;break;}
+                if(!done&&!redraw)continue;
+            }
+        }
+        tui_mouse_clear_menu(top_r,menu_rows);
+        fputs("\0338",stdout);fflush(stdout); /* DECRC: back to composer cursor */
+        if(!want_prompt_mouse)tui_mouse_disable();
+        if(have_term)tcsetattr(STDIN_FILENO,TCSANOW,&oldt);
+        if(buf){
+            if(chosen>0){
+                char *full=vs_tui_format_submitted_item(chosen);
+                tui_clear_composer_view();
+                if(full){fputs(full,stdout);free(full);}
+                fputs("\r\n",stdout);
+                tui_reserve_editor();
+            }
+            tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,popup_rows_p);
+        }else if(chosen>0){
+            char *full=vs_tui_format_submitted_item(chosen);
+            if(full){fputs(full,stdout);free(full);}
+            fputs("\r\n",stdout);
+        }
+    }
+}
+
+static void tui_print_submitted_line(const char *buf)
+{
+    char *echo;
+    tui_clear_composer_view();
+    echo=vs_tui_format_submitted_echo(buf);
+    if(tui_colour)fputs(T_BOLD T_CYAN,stdout);
+    fputs("\xe2\x9d\xaf ",stdout);
+    if(tui_colour)fputs(T_RESET,stdout);
+    if(echo){fputs(echo,stdout);free(echo);}
+    fputs("\r\n",stdout);
+    fflush(stdout);
+}
+
 static int tui_read_line(char *buf,size_t cap,int *submitted)
 {
-    struct termios oldt,raw;size_t len=0,cursor=0;int hist=tui_history_count;unsigned char ch,key;ssize_t rr;char draft[4096];int browsing=0,slash_selected=0,slash_dismissed=0,popup_rows=0;
-    int truncated=0;
+    struct termios oldt,raw;size_t len=0,cursor=0;int hist=tui_history_count;unsigned char ch,key;ssize_t rr;char *draft=NULL;TuiPasteSpan draft_pastes[TUI_PASTE_MAX];size_t draft_count=0;int draft_truncated=0,draft_pasted=0;int browsing=0,slash_selected=0,slash_dismissed=0,popup_rows=0;
+    int truncated=0,pasted=0;
+    tui_paste_count=0;
     *submitted=0;
-    if(!isatty(STDIN_FILENO)||tcgetattr(STDIN_FILENO,&oldt)!=0){if(!fgets(buf,(int)cap,stdin))return 0;buf[strcspn(buf,"\r\n")]=0;return 1;}
-    raw=oldt;raw.c_lflag&=(tcflag_t)~(ICANON|ECHO);raw.c_iflag&=(tcflag_t)~(IXON|ICRNL);raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;if(tcsetattr(STDIN_FILENO,TCSAFLUSH,&raw)!=0){if(!fgets(buf,(int)cap,stdin))return 0;buf[strcspn(buf,"\r\n")]=0;return 1;}
+    if(!isatty(STDIN_FILENO)||!isatty(STDOUT_FILENO)||tcgetattr(STDIN_FILENO,&oldt)!=0){if(!fgets(buf,(int)cap,stdin))return 0;buf[strcspn(buf,"\r\n")]=0;vs_tui_submitted_add(buf);return 1;}
+    raw=oldt;raw.c_lflag&=(tcflag_t)~(ICANON|ECHO|IEXTEN);raw.c_iflag&=(tcflag_t)~(IXON|IXOFF|ICRNL);raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;if(tcsetattr(STDIN_FILENO,TCSAFLUSH,&raw)!=0){if(!fgets(buf,(int)cap,stdin))return 0;buf[strcspn(buf,"\r\n")]=0;return 1;}
     fputs("\033[?2004h",stdout);fflush(stdout);
-    buf[0]=draft[0]=0;tui_editor_cursor_row=0;
-    {struct winsize ws;int h=24;if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&ws)==0&&ws.ws_row>0)h=ws.ws_row;
-     tui_composer_rows=h>10?TUI_COMPOSER_MAX_ROWS:(h>4?h-3:1);
-     tui_composer_top=0;tui_composer_cursor_row=0;
-     for(int k=1;k<tui_composer_rows;k++)fputc('\n',stdout);
-     if(tui_composer_rows>1)printf("\033[%dA",tui_composer_rows-1);fputc('\r',stdout);}
+    if(tui_mouse_prompt_wanted())tui_mouse_enable();
+    buf[0]=0;
+    tui_reserve_editor();
     tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);
     for(;;){
-        rr=read(STDIN_FILENO,&ch,1);if(rr<=0){if(rr<0&&errno==EINTR)continue;tui_clear_popup(popup_rows);fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);return 0;}
-        if(ch=='\r'){if(!slash_dismissed&&cursor==len&&tui_slash_matches(buf,NULL,64)>0){const char *m[64];int n=tui_slash_matches(buf,m,64);if(slash_selected>=n)slash_selected=n-1;size_t z=strlen(m[slash_selected]);if(z>=cap)z=cap-1;memcpy(buf,m[slash_selected],z);buf[z]=0;len=cursor=z;slash_dismissed=1;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}tui_clear_popup(popup_rows);popup_rows=0;tui_redraw_cursor(buf,len);if(tui_composer_rows-1>tui_composer_cursor_row)printf("\033[%dB",tui_composer_rows-1-tui_composer_cursor_row);fputs("\r\n",stdout);break;}
-        if(ch==4){if(len==0){tui_clear_popup(popup_rows);fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);return 0;}continue;}
-        if(ch=='\n'){if(len+1<cap){memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]='\n';len++;slash_dismissed=1;tui_redraw_cursor(buf,cursor);}else {truncated=1;fputc('\a',stdout);}continue;}
-        if(ch==127||ch==8){if(cursor){size_t prev=tui_prev_char(buf,cursor);memmove(buf+prev,buf+cursor,len-cursor+1);len-=cursor-prev;cursor=prev;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}continue;}
-        if(ch==20){/* Ctrl+T: show tasks list */tui_clear_popup(popup_rows);popup_rows=0;if(tui_active_ctx){char *r=vs_task_list(&tui_active_ctx->tasks,64);if(r){cprintf(T_BOLD T_BLUE,"\nTasks\n");printf("%s\n",r);free(r);}else warnf("No tasks.\n");}else warnf("No active context.\n");{int k;for(k=1;k<tui_composer_rows;k++)fputc('\n',stdout);if(tui_composer_rows>1)printf("\033[%dA",tui_composer_rows-1);fputc('\r',stdout);}tui_composer_cursor_row=0;tui_composer_top=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
-        if(ch==18){/* Ctrl+R: checkpoint rollback */tui_clear_popup(popup_rows);popup_rows=0;if(tui_active_ctx){int rc=vs_checkpoint_rollback(&tui_active_ctx->checkpoints,NULL);if(rc==0)successf("Rolled back to previous checkpoint\n");else errorf("No checkpoint to rollback\n");}else errorf("No active context.\n");{int k;for(k=1;k<tui_composer_rows;k++)fputc('\n',stdout);if(tui_composer_rows>1)printf("\033[%dA",tui_composer_rows-1);fputc('\r',stdout);}tui_composer_cursor_row=0;tui_composer_top=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
-        if(ch==21){buf[0]=0;len=cursor=0;browsing=0;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
-        if(ch==23){size_t start=cursor;while(start>0&&buf[start-1]==' ')start--;while(start>0&&buf[start-1]!=' ')start=tui_prev_char(buf,start);memmove(buf+start,buf+cursor,len-cursor+1);len-=cursor-start;cursor=start;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
-        if(ch==1){cursor=0;slash_dismissed=1;tui_redraw_cursor(buf,cursor);continue;}if(ch==5){cursor=len;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
-        if(ch==12){fputs("\033[2J\033[H",stdout);popup_rows=0;tui_composer_cursor_row=0;tui_composer_top=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
-        if(ch=='\t'){if(cursor==len&&!strchr(buf,'\n')){if(buf[0]=='/'&&strchr(buf,' ')==NULL){complete_slash(buf,cap,&len);cursor=len;}else tui_complete_path(buf,cap,&len,&cursor);slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}continue;}
+        {int gc=tui_in_getc_wait(-1);rr=gc<0?-1:1;if(gc>=0)ch=(unsigned char)gc;}if(rr<=0){if(rr<0&&errno==EINTR)continue;tui_clear_popup(popup_rows);tui_mouse_disable();fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);free(draft);return 0;}
+        if(ch=='\r'){
+            if(popup_rows){
+                const char *m[TUI_SLASH_CAP];
+                int n=tui_slash_matches(buf,m,TUI_SLASH_CAP);
+                if(n>0){
+                    size_t z=strlen(m[slash_selected<n?slash_selected:n-1]);
+                    const char *choice=m[slash_selected<n?slash_selected:n-1];
+                    if(z>=cap){z=cap-1;truncated=1;}
+                    memcpy(buf,choice,z);buf[z]=0;len=cursor=z;
+                    if(z&&buf[z-1]==' '){
+                        slash_dismissed=1;
+                        tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);
+                        continue;
+                    }
+                }
+            }
+            tui_clear_popup(popup_rows);popup_rows=0;
+            tui_dropdown_mouse_sync(0);
+            tui_print_submitted_line(buf);
+            break;
+        }
+        if(ch==4){if(len==0){tui_clear_popup(popup_rows);tui_mouse_disable();fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);free(draft);return 0;}continue;}
+        if(ch=='\n'){if(len+1<cap){tui_paste_edit(cursor,cursor,1);memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]='\n';len++;slash_dismissed=1;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}else {truncated=1;fputc('\a',stdout);}continue;}
+        if(ch==127||ch==8){if(cursor){size_t prev=tui_paste_step(cursor,tui_prev_char(buf,cursor));tui_paste_edit(prev,cursor,0);memmove(buf+prev,buf+cursor,len-cursor+1);len-=cursor-prev;cursor=prev;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}continue;}
+        if(ch==20){/* Ctrl+T: show tasks list */tui_clear_popup(popup_rows);popup_rows=0;if(tui_active_ctx){char *r=vs_task_list(&tui_active_ctx->tasks,64);if(r){cprintf(T_BOLD T_BLUE,"\nTasks\n");printf("%s\n",r);free(r);}else warnf("No tasks.\n");}else warnf("No active context.\n");tui_reserve_editor();tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+        if(ch==18){/* Ctrl+R: checkpoint rollback */tui_clear_popup(popup_rows);popup_rows=0;if(tui_active_ctx){int rc=vs_checkpoint_rollback(&tui_active_ctx->checkpoints,NULL);if(rc==0)successf("Rolled back to previous checkpoint\n");else errorf("No checkpoint to rollback\n");}else errorf("No active context.\n");tui_reserve_editor();tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+        if(ch==22){/* Ctrl+V requests an image; terminal paste still inserts ordinary text. */
+            tui_clear_popup(popup_rows);popup_rows=0;
+            tui_clear_composer_view();
+            if(tui_paste_clipboard_image(tui_active_ctx)==0)
+                successf("Clipboard image attached to next request. Use /attachments to review.\n");
+            else errorf("No image attached. Ctrl+V needs a local macOS clipboard PNG; use /attach PATH for files or on other platforms.\n");
+            tui_reserve_editor();tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);
+            continue;
+        }
+        if(ch==15){tui_open_expand_picker(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+        if(ch==21){buf[0]=0;len=cursor=0;tui_paste_count=0;browsing=0;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+        if(ch==23){size_t start=cursor,prev;while(start>0&&buf[start-1]==' '){prev=tui_paste_step(start,start-1);if(prev!=start-1)break;start=prev;}while(start>0&&buf[start-1]!=' '){prev=tui_paste_step(start,tui_prev_char(buf,start));start=prev;}start=tui_paste_step(cursor,start);tui_paste_edit(start,cursor,0);memmove(buf+start,buf+cursor,len-cursor+1);len-=cursor-start;cursor=start;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+        if(ch==1){cursor=0;slash_dismissed=1;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}if(ch==5){cursor=len;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+        if(ch==12){fputs("\033[2J\033[H",stdout);popup_rows=0;tui_reserve_editor();tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+        if(ch=='\t'){if(!tui_paste_count&&cursor==len&&!strchr(buf,'\n')){if(buf[0]=='/'&&strchr(buf,' ')==NULL){complete_slash(buf,cap,&len);cursor=len;}else tui_complete_path(buf,cap,&len,&cursor);slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}continue;}
         if(ch==27){
             if(!tui_read_escape(&key)){if(tui_slash_matches(buf,NULL,64)>0){slash_dismissed=1;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}continue;}
+            if(tui_mouse_pending){
+                VSTUIMouseEvent ev=tui_mouse_ev;tui_mouse_pending=0;
+                if(ev.button==64||ev.button==65){
+                    if(popup_rows>0){int n=tui_slash_matches(buf,NULL,TUI_SLASH_CAP);
+                        if(ev.button==64&&slash_selected>0)slash_selected--;
+                        else if(ev.button==65&&slash_selected<n-1)slash_selected++;
+                        tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}
+                    continue;
+                }
+                if(ev.press&&ev.button==0){
+                    if(popup_rows>0){
+                        const char *m[TUI_SLASH_CAP];
+                        int n=tui_slash_matches(buf,m,TUI_SLASH_CAP),show,offset,item_row,cr;
+                        if(n<=0||tui_popup_capacity<2)continue;
+                        show=n<tui_popup_capacity?n:tui_popup_capacity-1;
+                        if(slash_selected>=n)slash_selected=n-1;if(slash_selected<0)slash_selected=0;
+                        offset=slash_selected>=show?slash_selected-show+1:0;
+                        cr=tui_query_cursor_row();
+                        if(cr<=0)continue;
+                        item_row=ev.y-(cr-tui_composer_cursor_row+tui_composer_rows);
+                        if(item_row>=0&&item_row<show){
+                            const char *choice=m[offset+item_row];size_t z=strlen(choice);
+                            if(z>=cap){z=cap-1;truncated=1;}
+                            memcpy(buf,choice,z);buf[z]=0;len=cursor=z;slash_selected=offset+item_row;
+                            if(z&&buf[z-1]==' '){slash_dismissed=1;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}
+                            tui_clear_popup(popup_rows);popup_rows=0;
+                            tui_dropdown_mouse_sync(0);
+                            tui_print_submitted_line(buf);
+                            break;
+                        }
+                    }else if(tui_mouse_prompt_wanted()){
+                        tui_open_expand_picker(buf,cursor,slash_selected,slash_dismissed,&popup_rows);
+                    }
+                }
+                continue;
+            }
             if(key=='2'){
                 unsigned char seq[3];size_t j;
                 for(j=0;j<3;j++)if(read(STDIN_FILENO,&seq[j],1)!=1)break;
                 if(j==3&&seq[0]=='0'&&seq[1]=='0'&&seq[2]=='~'){
-                    size_t available=cap-len-1,added;char *paste=(char*)malloc(available?available:1);int trunc=0;
+                    size_t available=cap-len-1,added;char *paste=(char*)malloc(available+1);int trunc=0;
                     if(paste){added=tui_receive_paste(paste,available,&trunc);
-                        if(added){memmove(buf+cursor+added,buf+cursor,len-cursor+1);memcpy(buf+cursor,paste,added);len+=added;cursor+=added;}
+                        if(added&&!trunc&&tui_paste_files(tui_active_ctx,paste,added)){
+                            tui_clear_popup(popup_rows);popup_rows=0;
+                            tui_clear_composer_view();
+                            successf("Pasted files attached to next request. Use /attachments to review.\n");
+                            tui_reserve_editor();
+                        }else if(added){
+                            tui_paste_edit(cursor,cursor,added);
+                            if(added>=256||memchr(paste,'\n',added))tui_paste_add(cursor,cursor+added);
+                            memmove(buf+cursor+added,buf+cursor,len-cursor+1);memcpy(buf+cursor,paste,added);len+=added;cursor+=added;
+                        }
                         free(paste);
                     }else {char discard[1];tui_receive_paste(discard,0,&trunc);trunc=1;}
-                    browsing=0;slash_dismissed=1;slash_selected=0;
+                    pasted=1;browsing=0;slash_dismissed=1;slash_selected=0;
                     tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);
-                    if(trunc){truncated=1;fputc('\a',stdout);fputs("\r\n[Paste modified: input exceeded capacity or contained control characters]\r\n",stdout);tui_composer_cursor_row=0;}
+                    if(trunc){
+                        truncated=1;fputc('\a',stdout);
+                        if(tui_composer_rows-1>tui_composer_cursor_row)printf("\033[%dB",tui_composer_rows-1-tui_composer_cursor_row);
+                        fputs("\r\n[Paste modified: input exceeded capacity or contained control characters]\r\n",stdout);
+                        tui_reserve_editor();
+                        tui_redraw_cursor(buf,cursor);
+                    }
                     continue;
                 }
                 continue;
             }
             if(key=='A'||key=='B'){
-                if(!slash_dismissed&&cursor==len){const char *m[64];int n=tui_slash_matches(buf,m,64);if(n>0){if(key=='A'&&slash_selected>0)slash_selected--;else if(key=='B'&&slash_selected<n-1)slash_selected++;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}}
-                if(!browsing){snprintf(draft,sizeof(draft),"%s",buf);browsing=1;}
+                if(popup_rows){int n=tui_slash_matches(buf,NULL,TUI_SLASH_CAP);if(n>0){if(key=='A'&&slash_selected>0)slash_selected--;else if(key=='B'&&slash_selected<n-1)slash_selected++;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;}}
+                if(!browsing){
+                    char *saved=strdup(buf);
+                    if(!saved){fputc('\a',stdout);continue;}
+                    free(draft);draft=saved;draft_count=tui_paste_count;
+                    draft_truncated=truncated;draft_pasted=pasted;
+                    memcpy(draft_pastes,tui_pastes,draft_count*sizeof(*tui_pastes));
+                    hist=tui_history_count;browsing=1;
+                }
                 if(key=='A'&&hist>0)hist--;else if(key=='B'&&hist<tui_history_count)hist++;
-                if(hist>=0&&hist<tui_history_count)snprintf(buf,cap,"%s",tui_history[hist]);else snprintf(buf,cap,"%s",draft);
+                if(hist>=0&&hist<tui_history_count){
+                    snprintf(buf,cap,"%s",tui_history[hist]);tui_paste_count=0;
+                    truncated|=strlen(tui_history[hist])>=cap;
+                    pasted=1; /* Recalled text is not freshly typed consent. */
+                }else {
+                    snprintf(buf,cap,"%s",draft);tui_paste_count=draft_count;
+                    truncated=draft_truncated;pasted=draft_pasted;
+                    memcpy(tui_pastes,draft_pastes,draft_count*sizeof(*tui_pastes));
+                }
                 len=strlen(buf);cursor=len;slash_selected=0;slash_dismissed=0;
             }else if(key=='Z'){if(tui_active_ctx){vs_workflow_cycle_mode(&tui_active_ctx->workflow);tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}else fputc('\a',stdout);continue;
-            }else if(key=='C'&&cursor<len){cursor=tui_next_char(buf,len,cursor);slash_dismissed=1;}else if(key=='D'&&cursor>0){cursor=tui_prev_char(buf,cursor);slash_dismissed=1;}else if(key=='H'){cursor=0;slash_dismissed=1;}else if(key=='F'){cursor=len;slash_dismissed=0;}else if(key=='3'){fd_set set;struct timeval tv;FD_ZERO(&set);FD_SET(STDIN_FILENO,&set);tv.tv_sec=0;tv.tv_usec=80000;if(select(STDIN_FILENO+1,&set,NULL,NULL,&tv)>0&&read(STDIN_FILENO,&key,1)==1&&key=='~'&&cursor<len){size_t next=tui_next_char(buf,len,cursor);memmove(buf+cursor,buf+next,len-next+1);len-=next-cursor;slash_selected=0;slash_dismissed=0;}}
+            }else if(key=='C'&&cursor<len){cursor=tui_paste_step(cursor,tui_next_char(buf,len,cursor));slash_dismissed=1;}else if(key=='D'&&cursor>0){cursor=tui_paste_step(cursor,tui_prev_char(buf,cursor));slash_dismissed=1;}else if(key=='H'){cursor=0;slash_dismissed=1;}else if(key=='F'){cursor=len;slash_dismissed=0;}else if(key=='3'){fd_set set;struct timeval tv;FD_ZERO(&set);FD_SET(STDIN_FILENO,&set);tv.tv_sec=0;tv.tv_usec=80000;if(select(STDIN_FILENO+1,&set,NULL,NULL,&tv)>0&&read(STDIN_FILENO,&key,1)==1&&key=='~'&&cursor<len){size_t next=tui_paste_step(cursor,tui_next_char(buf,len,cursor));tui_paste_edit(cursor,next,0);memmove(buf+cursor,buf+next,len-next+1);len-=next-cursor;slash_selected=0;slash_dismissed=0;}}
             tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);continue;
         }
-        if(ch>=32&&ch!=127){if(len+1<cap){memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]=(char)ch;len++;browsing=0;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}else {truncated=1;fputc('\a',stdout);}continue;}
+        if(ch>=32&&ch!=127){if(len+1<cap){tui_paste_edit(cursor,cursor,1);memmove(buf+cursor+1,buf+cursor,len-cursor+1);buf[cursor++]=(char)ch;len++;browsing=0;slash_selected=0;slash_dismissed=0;tui_redraw_editor(buf,cursor,slash_selected,slash_dismissed,&popup_rows);}else {truncated=1;fputc('\a',stdout);}continue;}
         truncated=1; /* Ignored input must not become an approval. */
     }
-    tui_clear_popup(popup_rows);fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);history_add_line(buf);*submitted=!truncated&&isatty(STDOUT_FILENO);return 1;
+    tui_clear_popup(popup_rows);tui_mouse_disable();fputs("\033[?2004l",stdout);tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);free(draft);tui_paste_count=0;if(!truncated)history_add_line(buf);if(!truncated)vs_tui_submitted_add(buf);*submitted=!pasted&&!truncated&&isatty(STDOUT_FILENO);return 1;
+}
+
+static void tui_one_line_copy(char *dst,size_t cap,const char *src,size_t maxlen)
+{
+    size_t n=0;if(!dst||cap==0)return;
+    while(src&&*src&&n+1<cap&&n<maxlen){if(*src!='\r'&&*src!='\n')dst[n++]=*src;src++;}
+    dst[n]=0;
 }
 
 static int tui_choose(const char *prompt,const char *const *options,int count,char *answer,size_t cap)
 {
-    int i,selected=0;unsigned char key;struct termios oldt,raw;int tty=isatty(STDIN_FILENO)&&isatty(STDOUT_FILENO)&&tcgetattr(STDIN_FILENO,&oldt)==0;
+    int i,selected=0,off=0,skip=0,done=0;unsigned char key;
+    struct termios oldt,raw;int tty=isatty(STDIN_FILENO)&&isatty(STDOUT_FILENO)&&tcgetattr(STDIN_FILENO,&oldt)==0;
     if(count<=0||!options||!answer||cap==0)return -1;
     if(!tty){printf("%s\n",prompt?prompt:"");for(i=0;i<count;i++)printf("  %d) %s\n",i+1,options[i]);printf("Choose 1-%d%s (or Enter to skip): ",count,count==2&&strstr(options[0],"Yes")&&strstr(options[1],"No")?", y=yes, n=no":"");fflush(stdout);if(!fgets(answer,(int)cap,stdin))return -1;answer[strcspn(answer,"\r\n")]=0;if(!answer[0])return -1;if(count==2&&strstr(options[0],"Yes")&&strstr(options[1],"No")&&(answer[0]=='y'||answer[0]=='Y'))i=1;else if(count==2&&strstr(options[0],"Yes")&&strstr(options[1],"No")&&(answer[0]=='n'||answer[0]=='N'))i=2;else i=atoi(answer);if(i<1||i>count)return -1;snprintf(answer,cap,"%s",options[i-1]);return i-1;}
-    raw=oldt;raw.c_lflag&=(tcflag_t)~(ICANON|ECHO);raw.c_iflag&=(tcflag_t)~(IXON|ICRNL);raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;if(tcsetattr(STDIN_FILENO,TCSAFLUSH,&raw)!=0)return -1;
-    for(;;){printf("\r\033[2K%s\n",prompt?prompt:"");for(i=0;i<count;i++){if(i==selected)cprintf(T_BOLD T_CYAN,"  > %s\n",options[i]);else printf("    %s\n",options[i]);}cprintf(T_DIM,"Use Up/Down, Enter to choose, Esc to skip.\n");fflush(stdout);if(read(STDIN_FILENO,&key,1)!=1)break;if(key==27){if(tui_read_escape(&key)){if(key=='A'&&selected>0)selected--;else if(key=='B'&&selected<count-1)selected++;else if(key=='\r'||key=='\n')break;else continue;}else break;}else if(key=='y'||key=='Y'){selected=0;break;}else if(key=='n'||key=='N'){selected=count>1?1:0;break;}else if(key=='\r'||key=='\n')break;}
-    (void)tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);putchar('\n');snprintf(answer,cap,"%s",options[selected]);return selected;
+    raw=oldt;raw.c_lflag&=(tcflag_t)~(ICANON|ECHO|IEXTEN);raw.c_iflag&=(tcflag_t)~(IXON|IXOFF|ICRNL);raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;if(tcsetattr(STDIN_FILENO,TCSANOW,&raw)!=0)return -1;
+    {
+        struct winsize ws;int h=24,show=count<8?count:8,menu_rows,top_r;int want_pm=tui_mouse_prompt_wanted();
+        if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&ws)==0&&ws.ws_row>0)h=ws.ws_row;
+        menu_rows=show+2;top_r=h-menu_rows-2;if(top_r<1)top_r=1;
+        if(tui_mouse_mode!=0&&tui_mouse_supported())tui_mouse_enable();
+        fputs("\0337",stdout);fflush(stdout);
+        while(!done){
+            int k;char hdr[220],opt[180];
+            if(selected<off)off=selected;
+            if(selected>=off+show)off=selected-show+1;
+            if(off<0)off=0;if(off>count-show)off=count-show;
+            tui_one_line_copy(hdr,sizeof(hdr),prompt,180);
+            printf("\033[%d;1H\033[2K",top_r);
+            if(tui_colour)fputs(T_BOLD T_BLUE,stdout);fputs(hdr,stdout);if(tui_colour)fputs(T_RESET,stdout);
+            for(k=0;k<show;k++){
+                int idx=off+k;
+                tui_one_line_copy(opt,sizeof(opt),options[idx],150);
+                printf("\033[%d;1H\033[2K",top_r+1+k);
+                if(idx==selected){if(tui_colour)fputs(T_BOLD T_CYAN,stdout);printf("  > %s",opt);if(tui_colour)fputs(T_RESET,stdout);}
+                else printf("    %s",opt);
+            }
+            printf("\033[%d;1H\033[2K",top_r+show+1);
+            if(tui_colour)fputs(T_DIM,stdout);fputs("Click an option to choose, or Up/Down + Enter. Esc skips.",stdout);if(tui_colour)fputs(T_RESET,stdout);
+            fflush(stdout);
+            {int gc=tui_in_getc_wait(-1);if(gc<0){skip=1;done=1;break;}key=(unsigned char)gc;}
+            if(key==27){
+                if(!tui_read_escape(&key)){skip=1;done=1;break;}
+                if(tui_mouse_pending){
+                    VSTUIMouseEvent ev=tui_mouse_ev;tui_mouse_pending=0;
+                    if(ev.button==64){if(selected>0)selected--;}
+                    else if(ev.button==65){if(selected<count-1)selected++;}
+                    else if(ev.press&&ev.button==0){
+                        int r=ev.y-(top_r+1);
+                        if(r>=0&&r<show){selected=off+r;done=1;}
+                        else if(ev.y<top_r||ev.y>top_r+menu_rows-1){skip=1;done=1;}
+                    }
+                }else if(key=='A'&&selected>0)selected--;else if(key=='B'&&selected<count-1)selected++;
+            }else if(key=='\r'||key=='\n'){done=1;}
+            else if(key=='y'||key=='Y'){selected=0;done=1;}
+            else if(key=='n'||key=='N'){selected=count>1?1:0;done=1;}
+            else if(key==3){skip=1;done=1;}
+        }
+        tui_mouse_clear_menu(top_r,menu_rows);
+        fputs("\0338",stdout);fflush(stdout);
+        if(!want_pm)tui_mouse_disable();
+        (void)tcsetattr(STDIN_FILENO,TCSANOW,&oldt);putchar('\n');fflush(stdout);
+        if(skip)return -1;
+        snprintf(answer,cap,"%s",options[selected]);return selected;
+    }
 }
 
 static void tui_plan_tree(const VSWorkflow *w)
@@ -536,20 +1230,56 @@ static int spin_thread_ok=0,spin_running=0,spin_drawn=0,spin_enabled=0,spin_fram
 static int spin_streaming=0;
 static char spin_label[128]="Thinking";
 static time_t spin_started=0;
+/* Mid-turn user input line pinned below the spinner on interactive TTY turns. */
+static int mid_input_active=0,mid_line_drawn=0;
+static VSTUIMidLine mid_line;
 
 static void spin_erase_locked(void)
 {
-    if(spin_drawn){fputs("\r\033[2K",stdout);spin_drawn=0;fflush(stdout);}
+    if(mid_line_drawn){
+        fputs("\r\033[2K",stdout);
+        if(spin_drawn)fputs("\033[1A\r\033[2K",stdout);
+        mid_line_drawn=0;spin_drawn=0;
+    }else if(spin_drawn){
+        fputs("\r\033[2K",stdout);
+        spin_drawn=0;
+    }
+    fflush(stdout);
 }
 
 static void spin_draw_locked(void)
 {
     static const char frames[]="|/-\\";
     long elapsed;
-    if(!spin_enabled||!spin_running||spin_streaming)return;
+    int draw_spin=spin_enabled&&spin_running&&!spin_streaming;
+    int draw_mid=mid_input_active&&spin_enabled;
+    /* Always erase the previous spinner+steering block from where the cursor
+       actually rests before redrawing: after a redraw with both lines shown,
+       the cursor sits on the lower (steering) line, not on the spinner line.
+       Without this, every 120 ms tick advanced one row down the terminal. */
+    spin_erase_locked();
+    if(!draw_spin&&!draw_mid)return;
     elapsed=(long)(time(NULL)-spin_started);
-    printf("\r\033[2K%c %s... %lds  (Ctrl-C to stop)",frames[spin_frame&3],spin_label,elapsed);
-    spin_frame++;spin_drawn=1;fflush(stdout);
+    if(draw_spin){
+        printf("\r\033[2K%c %s... %lds  (Ctrl-C to stop)",frames[spin_frame&3],spin_label,elapsed);
+        spin_frame++;spin_drawn=1;
+    }
+    if(draw_mid){
+        if(draw_spin)fputc('\n',stdout);
+        else fputs("\r\033[2K",stdout);
+        if(mid_line.len>0){
+            if(tui_colour)fputs(T_BOLD T_CYAN,stdout);
+            fputs("\xe2\x9d\xaf ",stdout); /* ❯ */
+            if(tui_colour)fputs(T_RESET,stdout);
+            fwrite(mid_line.buf,1,mid_line.len,stdout);
+        }else{
+            if(tui_colour)fputs(T_DIM,stdout);
+            fputs("\xe2\x9d\xaf Type and press Enter to steer after the current action",stdout);
+            if(tui_colour)fputs(T_RESET,stdout);
+        }
+        mid_line_drawn=1;
+    }
+    fflush(stdout);
 }
 
 static void *spin_main(void *arg)
@@ -617,9 +1347,11 @@ static int live_stream(void *userdata,const char *data,size_t len)
     spin_erase_locked();
     tui_stream_active=1;spin_streaming=1;
     if(tui_stream_append_locked(data,len)!=0){
+        spin_draw_locked();
         pthread_mutex_unlock(&spin_mutex);
         return 1;
     }
+    spin_draw_locked();
     pthread_mutex_unlock(&spin_mutex);
     return 0;
 }
@@ -671,6 +1403,22 @@ static void live_trace(void *userdata,int step,const char *kind,const char *deta
         pthread_mutex_unlock(&spin_mutex);
         return;
     }
+    if(vs_tui_trace_is_prose(kind)){
+        /* Assistant narration is rendered as a clean, separated assistant block
+           above the live spinner/input line, never as an [narration] trace row. */
+        if(vs_trace_phase(kind,detail,label,sizeof(label))){
+            strncpy(spin_label,label,sizeof(spin_label)-1);
+            spin_label[sizeof(spin_label)-1]=0;
+        }
+        if(detail&&*detail){
+            cprintf(T_BOLD T_GREEN,"\nVibeSolaris  (progress)\n");
+            if(tui_output_mode<2)vs_markdown_print(detail,tui_colour);
+            else tui_print_bounded(detail,8U*1024U,32U*1024U);
+        }
+        spin_draw_locked();
+        pthread_mutex_unlock(&spin_mutex);
+        return;
+    }
     if(tui_output_mode==0&&kind&&(!strcmp(kind,"model-input")||!strcmp(kind,"model-wait")||!strcmp(kind,"model-result"))){
         if(vs_trace_phase(kind,detail,label,sizeof(label))){
             strncpy(spin_label,label,sizeof(spin_label)-1);
@@ -680,23 +1428,124 @@ static void live_trace(void *userdata,int step,const char *kind,const char *deta
     }
     if(tui_colour)fputs(col,stdout);
     printf("%2d. [%-12s] ",step,kind?kind:"step");
-    tui_print_detail(kind,detail);
+    tui_print_detail(kind,detail,tui_output_mode,(unsigned long)step);
     if(tui_colour)fputs(T_RESET,stdout);
     fflush(stdout);
     if(vs_trace_phase(kind,detail,label,sizeof(label))){
         strncpy(spin_label,label,sizeof(spin_label)-1);
         spin_label[sizeof(spin_label)-1]=0;
     }
-    if(!tui_stream_active)spin_draw_locked();
+    spin_draw_locked();
     pthread_mutex_unlock(&spin_mutex);
 }
 
-static char *tui_run_agent(VSContext *c,const char *prompt,const char *heading,int suppress_history)
+typedef struct {
+    VSContext *c;
+    const char *prompt;
+    char *answer;
+    volatile int done;
+    pthread_mutex_t mu;
+} TUITurnJob;
+
+static void *tui_turn_job_main(void *arg)
+{
+    TUITurnJob *j=(TUITurnJob*)arg;
+    char *a=vs_agent_turn(j->c,j->prompt?j->prompt:"");
+    pthread_mutex_lock(&j->mu);j->answer=a;j->done=1;pthread_mutex_unlock(&j->mu);
+    return NULL;
+}
+
+static void tui_turn_job_done_lock(TUITurnJob *j,int *done)
+{
+    pthread_mutex_lock(&j->mu);*done=j->done;pthread_mutex_unlock(&j->mu);
+}
+
+/* Read mid-turn steering keystrokes on the main thread while vs_agent_turn runs
+   on a worker thread.  Only used on real interactive TTYs (never on pipes/SSH
+   non-tty sessions, where future prompts share stdin). */
+static char *tui_run_agent_steered(VSContext *c,const char *prompt)
+{
+    TUITurnJob job;
+    pthread_t th;
+    struct termios oldt,raw;
+    int tty=0;
+    char *answer=NULL;
+    memset(&job,0,sizeof(job));job.c=c;job.prompt=prompt;
+    pthread_mutex_init(&job.mu,NULL);
+    if(tcgetattr(STDIN_FILENO,&oldt)==0){
+        raw=oldt;
+        raw.c_lflag&=(tcflag_t)~(ICANON|ECHO);
+        raw.c_iflag&=(tcflag_t)~(IXON|ICRNL);
+        raw.c_cc[VMIN]=0;raw.c_cc[VTIME]=0;
+        if(tcsetattr(STDIN_FILENO,TCSANOW,&raw)==0)tty=1;
+    }
+    if(vs_thread_create_large_stack(&th,tui_turn_job_main,&job)!=0){
+        if(tty)tcsetattr(STDIN_FILENO,TCSANOW,&oldt);
+        pthread_mutex_destroy(&job.mu);
+        return vs_agent_turn(c,prompt?prompt:"");
+    }
+    if(tty){
+        int done=0;
+        pthread_mutex_lock(&spin_mutex);
+        vs_tui_midline_reset(&mid_line);mid_input_active=1;
+        spin_erase_locked();spin_draw_locked();
+        pthread_mutex_unlock(&spin_mutex);
+        while(!done){
+            fd_set rfds;struct timeval tv;int rc;
+            FD_ZERO(&rfds);FD_SET(STDIN_FILENO,&rfds);
+            tv.tv_sec=0;tv.tv_usec=100000;
+            rc=select(STDIN_FILENO+1,&rfds,NULL,NULL,&tv);
+            if(rc>0&&FD_ISSET(STDIN_FILENO,&rfds)){
+                unsigned char inb[256];ssize_t n=read(STDIN_FILENO,inb,sizeof(inb));
+                if(n>0){
+                    char submit[VS_TUI_MIDLINE_MAX+1];int do_submit=0;ssize_t bi;
+                    submit[0]=0;
+                    pthread_mutex_lock(&spin_mutex);
+                    spin_erase_locked();
+                    for(bi=0;bi<n;bi++){
+                        if(vs_tui_midline_byte(&mid_line,inb[bi])&&!do_submit){
+                            size_t z=mid_line.len;if(z>=sizeof(submit))z=sizeof(submit)-1;
+                            memcpy(submit,mid_line.buf,z);submit[z]=0;do_submit=1;
+                            vs_tui_midline_reset(&mid_line);
+                        }
+                    }
+                    spin_draw_locked();
+                    pthread_mutex_unlock(&spin_mutex);
+                    if(do_submit){
+                        int qrc=vs_agent_enqueue_user_input(c,submit);
+                        if(qrc!=0){
+                            pthread_mutex_lock(&spin_mutex);spin_erase_locked();
+                            if(qrc==-2)warnf("Steering queue is full (max %d pending) - message not queued.\n",VS_MAX_STEERING_QUEUE);
+                            else warnf("Message was not queued (empty or allocation failure).\n");
+                            spin_draw_locked();pthread_mutex_unlock(&spin_mutex);
+                        }
+                    }
+                }
+            }
+            tui_turn_job_done_lock(&job,&done);
+        }
+        tcsetattr(STDIN_FILENO,TCSANOW,&oldt);
+        /* The worker has finished (done==1): clear steering line and stop the
+           spinner immediately so no "Thinking..." frame can paint over the
+           final answer or the next user prompt. */
+        pthread_mutex_lock(&spin_mutex);
+        mid_input_active=0;spin_erase_locked();
+        pthread_mutex_unlock(&spin_mutex);
+        spin_stop();
+    }
+    pthread_join(th,NULL);
+    pthread_mutex_lock(&job.mu);answer=job.answer;job.answer=NULL;pthread_mutex_unlock(&job.mu);
+    pthread_mutex_destroy(&job.mu);
+    return answer;
+}
+
+static char *tui_run_agent_ex(VSContext *c,const char *prompt,const char *heading,int suppress_history,int allow_steering)
 {
     char *answer;
     void (*oldint)(int);
-    int old_suppress,cancelled;
+    int old_suppress,cancelled,use_steering;
     if(!c)return NULL;
+    use_steering=allow_steering&&isatty(STDIN_FILENO)&&isatty(STDOUT_FILENO);
     vs_cancel_clear(c);
     tui_active_ctx=c;
     oldint=signal(SIGINT,tui_sigint);
@@ -706,7 +1555,7 @@ static char *tui_run_agent(VSContext *c,const char *prompt,const char *heading,i
     vs_set_stream_callback(c,live_stream,NULL);
     tui_stream_reset(heading);
     spin_start();
-    answer=vs_agent_turn(c,prompt?prompt:"");
+    answer=use_steering?tui_run_agent_steered(c,prompt):vs_agent_turn(c,prompt?prompt:"");
     cancelled=vs_cancel_requested(c)!=0;
     spin_stop();
     vs_set_trace_callback(c,NULL,NULL);
@@ -720,9 +1569,16 @@ static char *tui_run_agent(VSContext *c,const char *prompt,const char *heading,i
     if(cancelled)printf("\n[Agent stopped by user.]\n");
     else if(c->pending_question)printf("\n[Agent is waiting for your answer.]\n");
     else printf("\n[Agent turn finished.]\n");
+    if(vs_agent_steering_count(c)>0)
+        cprintf(T_DIM,"%d queued message(s) remain and will be included in your next turn.\n",vs_agent_steering_count(c));
     fflush(stdout);
     pthread_mutex_unlock(&spin_mutex);
     return answer;
+}
+
+static char *tui_run_agent(VSContext *c,const char *prompt,const char *heading,int suppress_history)
+{
+    return tui_run_agent_ex(c,prompt,heading,suppress_history,1);
 }
 
 /* Collect a complete decision. Never interpret the first key of a longer reply
@@ -730,44 +1586,76 @@ static char *tui_run_agent(VSContext *c,const char *prompt,const char *heading,i
 static int tui_choose_plan(const VSContext *c)
 {
     struct termios oldt,raw;
-    char line[128],*s,*end;
+    char line[128];
     size_t n=0;
-    int complete=0,invalid=0;
+    int done=0,result=-1;int want_pm;
     unsigned char ch;
-    ssize_t got;
     if(!isatty(STDIN_FILENO)||!isatty(STDOUT_FILENO)||tcgetattr(STDIN_FILENO,&oldt)!=0)return -1;
-    raw=oldt;
-    raw.c_lflag&=(tcflag_t)~(ICANON|ECHO);
-    raw.c_iflag&=(tcflag_t)~(IXON|ICRNL);
-    raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;
-    if(tcsetattr(STDIN_FILENO,TCSAFLUSH,&raw)!=0)return -1;
-    fputs(vs_workflow_matches_plan_consent(c,"ok")?
-          "Accept this plan? [ok/y/1 = accept, n/2 = reject, Enter/Esc = defer] ":
-          "Accept this plan? [y/1 = accept, n/2 = reject, Enter/Esc = defer] ",stdout);
-    fflush(stdout);
-    for(;;){
-        got=read(STDIN_FILENO,&ch,1);
-        if(got<0&&errno==EINTR)continue;
-        if(got!=1||ch==27||ch==4)break;
-        if(ch=='\r'||ch=='\n'){complete=1;break;}
-        if(ch==127||ch==8){if(n){--n;fputs("\b \b",stdout);fflush(stdout);}continue;}
-        if((ch<32&&ch!='\t')||ch>126||n==sizeof(line)-1){invalid=1;continue;}
-        line[n++]=(char)ch;fputc(ch,stdout);fflush(stdout);
+    raw=oldt;raw.c_lflag&=(tcflag_t)~(ICANON|ECHO|IEXTEN);raw.c_iflag&=(tcflag_t)~(IXON|IXOFF|ICRNL);raw.c_cc[VMIN]=1;raw.c_cc[VTIME]=0;
+    if(tcsetattr(STDIN_FILENO,TCSANOW,&raw)!=0)return -1;
+    {
+        struct winsize ws;int h=24,menu_rows=3,top_r;
+        if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&ws)==0&&ws.ws_row>0)h=ws.ws_row;
+        top_r=h-menu_rows-2;if(top_r<1)top_r=1;
+        want_pm=tui_mouse_prompt_wanted();
+        if(tui_mouse_mode!=0&&tui_mouse_supported())tui_mouse_enable();
+        fputs("\0337",stdout);fflush(stdout);
+        line[0]=0;
+        while(!done){
+            printf("\033[%d;1H\033[2K",top_r);
+            if(tui_colour)fputs(T_BOLD T_BLUE,stdout);
+            fputs("Accept this plan?  (click a button, or type y/n/ok + Enter, Esc = defer)",stdout);
+            if(tui_colour)fputs(T_RESET,stdout);
+            printf("\033[%d;1H\033[2K",top_r+1);
+            if(tui_colour)fputs(T_BOLD T_GREEN,stdout);fputs("[ Accept ]",stdout);if(tui_colour)fputs(T_RESET,stdout);
+            printf("\033[%d;15H",top_r+1);
+            if(tui_colour)fputs(T_BOLD T_YELLOW,stdout);fputs("[ Reject ]",stdout);if(tui_colour)fputs(T_RESET,stdout);
+            printf("\033[%d;28H",top_r+1);
+            if(tui_colour)fputs(T_DIM,stdout);fputs("[ Defer ]",stdout);if(tui_colour)fputs(T_RESET,stdout);
+            printf("\033[%d;1H\033[2K\033[%d;1H> %s",top_r+2,top_r+2,line);
+            fflush(stdout);
+            {int gc=tui_in_getc_wait(-1);if(gc<0){result=-1;done=1;break;}ch=(unsigned char)gc;}
+            if(ch==27){
+                unsigned char k2;
+                if(!tui_read_escape(&k2)){result=-1;done=1;break;}
+                if(tui_mouse_pending){
+                    VSTUIMouseEvent ev=tui_mouse_ev;tui_mouse_pending=0;
+                    if(ev.press&&ev.button==0){
+                        if(ev.y==top_r+1){
+                            if(ev.x>=2&&ev.x<=11){result=0;done=1;}
+                            else if(ev.x>=15&&ev.x<=24){result=1;done=1;}
+                            else if(ev.x>=28&&ev.x<=35){result=-1;done=1;}
+                        }else if(ev.y<top_r||ev.y>top_r+menu_rows-1){result=-1;done=1;}
+                    }
+                }
+            }else if(ch=='\r'||ch=='\n'){
+                if(n==0){result=-1;done=1;}
+                else{
+                    char *s=line,*end;size_t tn=n;
+                    line[n]=0;
+                    if(vs_workflow_matches_plan_consent(c,line))result=0;
+                    else{
+                        while(tn>0&&isspace((unsigned char)*s)){s++;tn--;}
+                        end=s+tn;while(end>s&&isspace((unsigned char)end[-1]))end--;
+                        if(end-s==1&&(*s=='y'||*s=='Y'||*s=='1'))result=0;
+                        else if(end-s==1&&(*s=='n'||*s=='N'||*s=='2'))result=1;
+                        else result=-1;
+                    }
+                    done=1;
+                }
+            }else if(ch==127||ch==8){if(n){--n;line[n]=0;}}
+            else if((ch>=32&&ch<=126)||ch=='\t'){if(n<sizeof(line)-1){line[n++]=(char)ch;line[n]=0;}}
+            else if(ch==3){result=-1;done=1;}
+        }
+        tui_mouse_clear_menu(top_r,menu_rows);
+        fputs("\0338",stdout);fflush(stdout);
+        if(!want_pm)tui_mouse_disable();
+        (void)tcsetattr(STDIN_FILENO,TCSANOW,&oldt);putchar('\n');fflush(stdout);
+        return result;
     }
-    tcsetattr(STDIN_FILENO,TCSAFLUSH,&oldt);
-    putchar('\n');
-    if(!complete||invalid)return -1;
-    line[n]=0;
-    if(vs_workflow_matches_plan_consent(c,line))return 0;
-    s=line;while(isspace((unsigned char)*s))s++;
-    end=line+n;while(end>s&&isspace((unsigned char)end[-1]))end--;
-    if(end-s!=1)return -1;
-    if(*s=='y'||*s=='Y'||*s=='1')return 0;
-    if(*s=='n'||*s=='N'||*s=='2')return 1;
-    return -1;
 }
 
-static char *tui_accept_plan_and_resume(VSContext *c)
+static char *tui_accept_plan_and_resume_ex(VSContext *c,int allow_steering)
 {
     char continuation[VS_ACTIVE_TASK_MAX];
     if(vs_workflow_accept(&c->workflow)!=0)return NULL;
@@ -776,7 +1664,11 @@ static char *tui_accept_plan_and_resume(VSContext *c)
         return NULL;
     }
     successf("Plan accepted; continuing...\n");
-    return tui_run_agent(c,continuation,"VibeSolaris continuation",1);
+    return tui_run_agent_ex(c,continuation,"VibeSolaris continuation",1,allow_steering);
+}
+static char *tui_accept_plan_and_resume(VSContext *c)
+{
+    return tui_accept_plan_and_resume_ex(c,1);
 }
 
 static void print_subagents(const VSContext *c)
@@ -824,20 +1716,105 @@ static void usage_status(const VSContext *c)
            c->conversation_usage_responses,c->conversation_usage_responses==1?"":"s");
 }
 
-static void print_trace(const VSContext *c)
+static void print_trace(const VSContext *c,int mode,unsigned long selected)
 {
-    int i;
-    if(!c || c->trace_count<=0){warnf("(no activity trace yet)\n");return;}
+    int first=0,end,i;
     vs_trace_lock();
-    for(i=0;i<c->trace_count;i++){
+    end=c->trace_count;
+    if(selected){
+        if(selected<=c->trace_dropped||selected-c->trace_dropped>(unsigned long)end){
+            vs_trace_unlock();
+            warnf("Trace event %lu is not retained in the current trace. Use /trace to list available events.\n",selected);
+            return;
+        }
+        first=(int)(selected-c->trace_dropped-1);
+        end=first+1;
+    }else if(end<=0){
+        vs_trace_unlock();
+        warnf("(no activity trace yet)\n");
+        return;
+    }
+    cprintf(T_BOLD T_MAGENTA,"Activity trace\n");
+    for(i=first;i<end;i++){
+        unsigned long id=c->trace_dropped+(unsigned long)i+1;
         const char *col=trace_colour(c->trace[i].kind);
         if(tui_colour)fputs(col,stdout);
-        printf("%2d. [%-12s] ",i+1,c->trace[i].kind);
-        tui_print_detail(c->trace[i].kind,c->trace[i].detail?c->trace[i].detail:"");
+        printf("%2lu. [%-12s] ",id,c->trace[i].kind);
+        tui_print_detail(c->trace[i].kind,c->trace[i].detail,mode,id);
         if(tui_colour)fputs(T_RESET,stdout);
     }
-    if(c->trace_dropped)warnf("... %lu older trace events dropped\n",c->trace_dropped);
+    if(!selected&&c->trace_dropped)warnf("... %lu older trace events dropped\n",c->trace_dropped);
     vs_trace_unlock();
+}
+
+static unsigned long tui_trace_id(const char *text)
+{
+    unsigned long id=0;
+    if(!*text)return 0;
+    for(;*text;text++){
+        unsigned int digit;
+        if(*text<'0'||*text>'9')return 0;
+        digit=(unsigned int)(*text-'0');
+        if(id>(ULONG_MAX-digit)/10)return 0;
+        id=id*10+digit;
+    }
+    return id;
+}
+
+/* OSC 52 works over SSH when the local emulator permits clipboard writes.
+   Do not send unbounded payloads or claim the emulator accepted the write. */
+#define TUI_COPY_MAX (48U*1024U)
+static void tui_copy_transcript(const VSContext *c,int print)
+{
+    const char *term=getenv("TERM");
+    unsigned char *encoded=NULL;
+    char *text=NULL;
+    size_t n=0;
+    int i,count=0;
+    for(i=0;i<c->history_count;i++){
+        const char *role=c->history[i].role,*body=c->history[i].content,*label;
+        size_t bytes,label_bytes;
+        if(!body)continue;
+        if(!strcmp(role,"user"))label="User:\n";
+        else if(!strcmp(role,"assistant"))label="Assistant:\n";
+        else continue;
+        count++;
+        if(print){
+            fputs(label,stdout);
+            tui_print_plain(body);
+            fputs("\n\n",stdout);
+            continue;
+        }
+        if(!isatty(STDOUT_FILENO)||(term&&!strcmp(term,"dumb"))){
+            warnf("Clipboard requires a compatible terminal. Use /copy print or /export PATH.\n");
+            goto out;
+        }
+        bytes=strlen(body);label_bytes=strlen(label);
+        if(label_bytes+2>TUI_COPY_MAX-n||bytes>TUI_COPY_MAX-n-label_bytes-2){
+            warnf("Retained transcript exceeds the clipboard limit. Use /copy print or /export PATH.\n");
+            goto out;
+        }
+        if(!text){text=malloc(TUI_COPY_MAX);if(!text)goto oom;}
+        memcpy(text+n,label,label_bytes);n+=label_bytes;
+        memcpy(text+n,body,bytes);n+=bytes;
+        memcpy(text+n,"\n\n",2);n+=2;
+    }
+    if(!count)warnf("(no retained conversation messages)\n");
+    if(!count||print)goto out;
+    encoded=malloc(4*((n+2)/3)+1);
+    if(!encoded)goto oom;
+    if(EVP_EncodeBlock(encoded,(const unsigned char *)text,(int)n)<0||
+       printf("\033]52;c;%s\007",(const char *)encoded)<0||fflush(stdout)==EOF){
+        errorf("Unable to send clipboard request. Use /copy print or /export PATH.\n");
+    }else{
+        successf("Sent a terminal clipboard request for %d retained messages. Use /copy print if nothing was copied.\n",count);
+    }
+    goto out;
+oom:
+    errorf("Not enough memory to copy the transcript. Use /copy print or /export PATH.\n");
+out:
+    free(text);
+    free(encoded);
 }
 
 static void help(void)
@@ -867,7 +1844,7 @@ static void help(void)
     cprintf(T_CYAN,"  /claude-oauth client ID | authorize URL | token URL | scopes LIST | redirect URL\n");
     cprintf(T_CYAN,"  /claude-oauth login | /claude-oauth logout\n");
     cprintf(T_BOLD T_BLUE,"\nPlan and execution\n");
-    cprintf(T_CYAN,"  /mode auto|manual             ");printf("select autonomous or per-action confirmation mode\n");
+    cprintf(T_CYAN,"  /mode auto|plan|manual        ");printf("select execution mode (explicit /mode choice is saved as default)\n");
     cprintf(T_CYAN,"  /plan                          ");printf("show the accepted-plan task tree and approval state\n");
     cprintf(T_CYAN,"  Plan prompts                  ");printf("choose Yes/No with arrow keys + Enter (or y/n); slash commands remain available\n");
     cprintf(T_CYAN,"  /plan approve-action          ");printf("approve the exact pending Manual action, then resubmit the task\n");
@@ -878,7 +1855,7 @@ static void help(void)
     cprintf(T_DIM,"  The agent can also delegate on its own with [[VS_TOOL subagent task=\"...\"]].\n");
     cprintf(T_DIM,"  Use only the client ID Anthropic issues to VibeSolaris. Claude.ai and Claude Code subscription logins are refused.\n");
     cprintf(T_BOLD T_BLUE,"\nFiles, tools, cache and history\n");
-    cprintf(T_CYAN,"  /paste-image                  ");printf("attach clipboard image on macOS\n");
+    cprintf(T_CYAN,"  /paste-image                  ");printf("attach clipboard PNG on local macOS desktops\n");
     cprintf(T_CYAN,"  /attach PATH                  ");printf("attach a file or image to the next request\n");
     cprintf(T_CYAN,"  /attachments                  ");printf("list pending files/images and sizes\n");
     cprintf(T_CYAN,"  /attach-remove INDEX          ");printf("remove one pending attachment\n");
@@ -897,7 +1874,12 @@ static void help(void)
     cprintf(T_CYAN,"  /slash list|add NAME CMD|remove NAME|clear\n");
     cprintf(T_DIM,"  Custom slash commands may use $ARGS in their command template.\n");
     cprintf(T_CYAN,"  /usage                        ");printf("show provider-reported token usage for the current conversation\n");
-    cprintf(T_CYAN,"  /trace                        ");printf("show compact activity trace; /trace full shows the bounded stored trace\n");
+    cprintf(T_CYAN,"  /expand-paste [last|list|N]   ");printf("reprint a recent submitted message/paste in full (/expand alias)\n");
+    cprintf(T_CYAN,"  /expand-paste pick            ");printf("open the clickable/keyboard picker to expand a message\n");
+    cprintf(T_CYAN,"  /mouse auto|on|off|status     ");printf("mouse clicks in menus/dropdowns/plan approval (saved to ~/.vibesolaris/tui.conf)\n");
+    cprintf(T_CYAN,"  Ctrl+O in composer            ");printf("pick a recent submitted message with arrows/1-9 and print it in full\n");
+    cprintf(T_CYAN,"  /trace [N|full]               ");printf("append activity; N expands one event, full expands the retained trace\n");
+    cprintf(T_CYAN,"  /copy [print]                 ");printf("copy retained conversation via terminal clipboard, or print it inline\n");
     cprintf(T_CYAN,"  Ctrl+C during agent work      ");printf("stop the active provider/MCP/command operation without exiting VibeSolaris\n");
     cprintf(T_BOLD T_BLUE,"\nEncrypted configuration\n");
     cprintf(T_CYAN,"  /globalconfig status|load|save\n");
@@ -909,11 +1891,11 @@ static void help(void)
     cprintf(T_CYAN,"  /mcp add-http NAME URL [TOKEN]\n");
     cprintf(T_CYAN,"  /mcp remove NAME\n");
     cprintf(T_BOLD T_BLUE,"\nDisplay\n");
-    cprintf(T_CYAN,"  /colour auto|on|off|status    ");printf("ANSI colour control; /color remains a compatibility alias; NO_COLOR is respected in auto mode\n");
+    cprintf(T_CYAN,"  /colour auto|on|off|status    ");printf("ANSI colour control (saved to ~/.vibesolaris/tui.conf); NO_COLOR respected in auto mode\n");
     cprintf(T_CYAN,"  /output compact|normal|full   ");printf("control how much command/trace output is painted to the terminal\n");
     cprintf(T_DIM,"  Typing / opens a command dropdown (descriptions, Up/Down choose, Enter run, Tab complete, Esc close); Tab also completes relative paths; Up/Down recalls history (draft restored). Ctrl+J inserts a newline; Enter submits.\n");
     cprintf(T_DIM,"  Ctrl+A/E moves to start/end; Ctrl+U clears input; Ctrl+L clears the screen.\n");
-    cprintf(T_DIM,"  Ctrl+T shows tasks; Ctrl+R rolls back checkpoint; Shift+Tab cycles mode.\n");
+    cprintf(T_DIM,"  Ctrl+T shows tasks; Ctrl+R rolls back checkpoint; Ctrl+O expands a recent message; Shift+Tab cycles mode.\n");
     cprintf(T_CYAN,"  /permission list|allow|deny   ");printf("tool-level permission rules\n");
     cprintf(T_CYAN,"  /tasks list|search|create     ");printf("cross-session task management\n");
     cprintf(T_CYAN,"  /skills list                  ");printf("list loaded skills\n");
@@ -922,6 +1904,21 @@ static void help(void)
     cprintf(T_CYAN,"  /dream                        ");printf("memory consolidation (AutoDream)\n");
     cprintf(T_CYAN,"  /context                      ");printf("show context window usage\n");
     cprintf(T_CYAN,"  /compact                      ");printf("force context compaction\n");
+    cprintf(T_CYAN,"  /cost                         ");printf("show token usage and estimated costs\n");
+    cprintf(T_CYAN,"  /budget set SESSION_LIMIT     ");printf("set cost budget alerts\n");
+    cprintf(T_CYAN,"  /budget status                ");printf("show budget status\n");
+    cprintf(T_CYAN,"  /tokens                       ");printf("show token budget and compaction status\n");
+    cprintf(T_CYAN,"  /diff [summary|tree|file PATH]");printf("show file changes since checkpoint\n");
+    cprintf(T_CYAN,"  /security-review [path] [scope]");printf("scan code for security vulnerabilities\n");
+    cprintf(T_CYAN,"  /workflow run FILE            ");printf("execute multi-step workflow from JSON\n");
+    cprintf(T_CYAN,"  /workflow validate FILE       ");printf("validate workflow JSON format\n");
+    cprintf(T_CYAN,"  /schedule add NAME PROMPT SCH ");printf("add scheduled task\n");
+    cprintf(T_CYAN,"  /schedule list                ");printf("list scheduled tasks\n");
+    cprintf(T_CYAN,"  /schedule remove ID           ");printf("remove scheduled task\n");
+    cprintf(T_CYAN,"  /schedule status              ");printf("show schedule status\n");
+    cprintf(T_CYAN,"  /rewind N                     ");printf("undo last N turns (restore from checkpoint)\n");
+    cprintf(T_CYAN,"  /loop start \"PROMPT\" INTERVAL ");printf("run prompt periodically (seconds)\n");
+    cprintf(T_CYAN,"  /loop stop|pause|resume|status");printf("control loop execution\n");
     cprintf(T_CYAN,"  /tui fullscreen|prompt        ");printf("switch TUI display mode\n");
     cprintf(T_BOLD T_BLUE,"\nAdvanced features\n");
     cprintf(T_CYAN,"  /auto-mode on|off|status|rules");printf("action classifier (safe/risky/blocked)\n");
@@ -974,7 +1971,7 @@ static void help(void)
     cprintf(T_CYAN,"  /commit [generate]            ");printf("generate and run git commit\n");
     cprintf(T_CYAN,"  /pr [BRANCH]                  ");printf("generate PR description\n");
     cprintf(T_CYAN,"  /custom-commands list         ");printf("list custom slash commands from .md files (~/.vibesolaris/commands); type /NAME [args] to run one\n");
-    cprintf(T_CYAN,"  /effort LEVEL                 ");printf("set effort: low, medium, high, xhigh, max, ultracode\n");
+    cprintf(T_CYAN,"  /effort LEVEL                 ");printf("set reasoning effort: default, low, medium, high, xhigh, max, ultracode (saved)\n");
     cprintf(T_CYAN,"  /help                         ");printf("show this help\n");
     cprintf(T_CYAN,"  /quit                         ");printf("exit\n");
     cprintf(T_BOLD T_BLUE,"\nShell passthrough\n");
@@ -1088,7 +2085,7 @@ static void show_banner(const VSContext *c)
     cprintf(T_DIM,"  %s %s / %s\n",c->os_name,c->os_release,c->arch);
     cprintf(T_BLUE,"  provider=%s  model=%s  protocol=%s  cache=%s  native_tools=%s\n",c->provider.name,c->provider.model,vs_protocol_name(c->provider.protocol),c->cache_enabled?"on":"off",c->native_tools_enabled?"on":"off");
     cprintf(T_DIM,"  Type / for a command dropdown (/help lists all). Tab completes; long output is compacted on screen.\n");
-    cprintf(T_DIM,"  Enter sends · Ctrl+J newline · paste multiline text · /paste-image (macOS clipboard).\n");
+    cprintf(T_DIM,"  Enter sends · Ctrl+J newline · terminal paste for text or absolute file paths/URIs · Ctrl+V or /paste-image for macOS images · /attach PATH for files.\n");
 }
 
 int main(int argc, char **argv)
@@ -1102,6 +2099,7 @@ int main(int argc, char **argv)
     const char *config_path=NULL;
     const char *worktree_path=NULL;
     int resume_mode=0;
+    tui_colour_load_saved();
     for(i=1;i<argc;i++){
         if(!strcmp(argv[i],"--no-colour")||!strcmp(argv[i],"--no-color"))tui_colour_mode=0;
         else if(!strcmp(argv[i],"--colour")||!strcmp(argv[i],"--color"))tui_colour_mode=1;
@@ -1129,7 +2127,13 @@ int main(int argc, char **argv)
     }
     colour_refresh();
     vs_init(&c);
+    tui_mouse_load_saved();
+    tui_workflow_prefs_load_saved(&c);
     vs_tui_stream_init(&tui_stream);
+    /* Always load settings from settings store */
+    /* vs_init() loads legacy defaults before shared GUI/TUI preferences.
+     * Do not reload them here and overwrite the user's saved GUI settings. */
+    /* Allow command-line config file to override */
     if (config_path) vs_load_config(&c, config_path);
     /* Resume mode: continue this project's last conversation.  Every agent
        turn auto-saves the user-visible history under ~/.vibesolaris/
@@ -1150,28 +2154,46 @@ int main(int argc, char **argv)
     }
     while (1) {
         int submitted=0;
+
+        /* Check if loop needs execution */
+        if (vs_loop_needs_execution(&c)) {
+            vs_loop_execute_iteration(&c);
+        }
+
         if(!has_prefill){printf("\n");tui_status(&c);tui_active_ctx=&c;if (!tui_read_line(line,sizeof(line),&submitted)){tui_active_ctx=NULL;break;}tui_active_ctx=NULL;}
         has_prefill=0;
         if (!strcmp(line, "/quit")) break;
         else if (!strcmp(line,"/help"))help();
-        else if (!strcmp(line,"/effort") || !strcmp(line,"/effort status")){printf("effort=%s\n",tui_effort==0?"default":tui_effort==1?"low":tui_effort==2?"medium":"high");}
-        else if (!strncmp(line,"/effort ",8)){const char *v=line+8;if(!strcmp(v,"default"))tui_effort=0;else if(!strcmp(v,"low"))tui_effort=1;else if(!strcmp(v,"medium"))tui_effort=2;else if(!strcmp(v,"high"))tui_effort=3;else {errorf("usage: /effort default|low|medium|high\n");continue;}c.effort=tui_effort;successf("effort=%s (sent when provider protocol supports it)\n",v);}
+        else if (!strcmp(line,"/effort") || !strcmp(line,"/effort status")){printf("effort=%s (shared GUI/TUI setting)\n",vs_tui_effort_name(c.effort));}
+        else if (!strncmp(line,"/effort ",8)){
+            int m=vs_tui_effort_parse(line+8);
+            if(m<0||m>6){errorf("usage: /effort default|low|medium|high|xhigh|max|ultracode\n");continue;}
+            tui_effort=m;c.effort=m;
+            if(vs_persist_settings(&c)==0)
+                successf("effort=%s (saved; sent as reasoning_effort when model supports it)\n",vs_tui_effort_name(m));
+            else
+                warnf("effort=%s for this session, but configuration save failed\n",vs_tui_effort_name(m));
+        }
         else if (!strcmp(line,"/colour")||!strcmp(line,"/colour status")||!strcmp(line,"/color")||!strcmp(line,"/color status")){
-            printf("colour=%s mode=%s TERM=%s NO_COLOR=%s\n",tui_colour?"on":"off",tui_colour_mode<0?"auto":(tui_colour_mode?"on":"off"),getenv("TERM")?getenv("TERM"):"(unset)",getenv("NO_COLOR")?"set":"not set");
+            char sv[64];const char *sn=vs_tui_pref_load(NULL,"colour",sv,sizeof(sv))==0?vs_tui_colour_mode_name(vs_tui_colour_mode_parse(sv)):"unset";
+            printf("colour=%s mode=%s saved=%s TERM=%s NO_COLOR=%s\n",tui_colour?"on":"off",vs_tui_colour_mode_name(tui_colour_mode),sn,getenv("TERM")?getenv("TERM"):"(unset)",getenv("NO_COLOR")?"set":"not set");
         } else if (!strncmp(line,"/colour ",8) || !strncmp(line,"/color ",7)){
-            const char *v=!strncmp(line,"/colour ",8)?line+8:line+7;
-            if(!strcmp(v,"auto"))tui_colour_mode=-1;
-            else if(!strcmp(v,"on")||!strcmp(v,"always"))tui_colour_mode=1;
-            else if(!strcmp(v,"off")||!strcmp(v,"never"))tui_colour_mode=0;
-            else {errorf("usage: /colour auto|on|off|status\n");continue;}
-            colour_refresh();printf("colour=%s (mode=%s)\n",tui_colour?"on":"off",tui_colour_mode<0?"auto":(tui_colour_mode?"on":"off"));
+            const char *v=!strncmp(line,"/colour ",8)?line+8:line+7;int m=vs_tui_colour_mode_parse(v);
+            if(m==-2){errorf("usage: /colour auto|on|off|status\n");continue;}
+            tui_colour_mode=m;
+            colour_refresh();printf("colour=%s (mode=%s)\n",tui_colour?"on":"off",vs_tui_colour_mode_name(tui_colour_mode));
+            if(vs_tui_pref_save(NULL,"colour",vs_tui_colour_mode_name(m))==0)printf("  Saved to ~/.vibesolaris/tui.conf.\n");
+            else warnf("Could not save colour mode to ~/.vibesolaris/tui.conf; active for this session only.\n");
         } else if (!strcmp(line,"/paste-image")) {
             if(tui_paste_clipboard_image(&c)==0)successf("Clipboard image attached to next request.\n");
             else errorf("Unable to attach clipboard PNG (on macOS, grant clipboard automation permission and copy an image; elsewhere use /attach PATH).\n");
         } else if (!strncmp(line, "/provider ", 10)) {
             if(vs_set_provider(&c, line + 10)==0){if(vs_persist_settings(&c)==0)successf("provider=%s model=%s (saved)\n", c.provider.name,c.provider.model);else errorf("provider changed, but encrypted config could not be saved\n");}else errorf("unknown provider\n");
         } else if (!strncmp(line, "/protocol ", 10)) {
-            if(vs_set_protocol(&c,line+10)==0)successf("protocol=%s base=%s\n",vs_protocol_name(c.provider.protocol),c.provider.base_url);
+            if(vs_set_protocol(&c,line+10)==0){
+                if(vs_persist_settings(&c)==0)successf("protocol=%s base=%s (saved)\n",vs_protocol_name(c.provider.protocol),c.provider.base_url);
+                else errorf("Protocol changed for this session, but shared settings could not be saved\n");
+            }
             else errorf("protocol not supported by provider %s\n",c.provider.name);
         } else if (!strncmp(line, "/anthropic-auth ", 16)) {
             const char *mode=line+16;
@@ -1181,15 +2203,26 @@ int main(int argc, char **argv)
             if(vs_persist_settings(&c)==0)successf("Anthropic-compatible auth=%s (saved for %s)\n",mode,c.provider.name);
             else errorf("Anthropic auth changed, but encrypted config could not be saved\n");
         } else if (!strncmp(line, "/key ", 5)) {
-            vs_set_api_key(&c, line + 5);successf("API key saved for %s\n", c.provider.name);
+            vs_set_api_key(&c, line + 5);
+            if(vs_persist_settings(&c)==0)
+                successf("API key saved for %s\n", c.provider.name);
+            else
+                errorf("API key set for %s, but encrypted config could not be saved\n", c.provider.name);
         } else if (!strcmp(line, "/proxy") || !strcmp(line, "/proxy status")) {
             char pb[1024];vs_proxy_redacted(&c,pb,sizeof(pb));printf("proxy=%s  enabled=%s\n",pb,c.proxy_enabled?"yes":"no");
         } else if (!strncmp(line, "/proxy ", 7)) {
-            char pb[1024];if(vs_set_proxy(&c,line+7)==0){vs_proxy_redacted(&c,pb,sizeof(pb));successf("proxy=%s\n",pb);}else errorf("proxy must be ip:port or user:pass@ip:port; use /proxy off to disable\n");
+            char pb[1024];
+            if(vs_set_proxy(&c,line+7)==0){
+                vs_proxy_redacted(&c,pb,sizeof(pb));
+                if(vs_persist_settings(&c)==0)successf("proxy=%s (saved)\n",pb);
+                else errorf("Proxy changed for this session, but shared settings could not be saved\n");
+            }else errorf("proxy must be ip:port or user:pass@ip:port; use /proxy off to disable\n");
         } else if (!strncmp(line, "/model ", 7)) {
             vs_set_model(&c,line+7);if(vs_persist_settings(&c)==0)successf("model=%s (saved for %s)\n", c.provider.model,c.provider.name);else errorf("model=%s, but encrypted config could not be saved\n",c.provider.model);
         } else if (!strncmp(line, "/base ", 6)) {
-            vs_set_base_url(&c,line+6);successf("base=%s\n", c.provider.base_url);
+            vs_set_base_url(&c,line+6);
+            if(vs_persist_settings(&c)==0)successf("base=%s (saved)\n",c.provider.base_url);
+            else errorf("Base URL changed for this session, but shared settings could not be saved\n");
         } else if (!strcmp(line, "/claude-oauth status")) {
             claude_oauth_status(&c);
         } else if (!strncmp(line, "/claude-oauth client ", 21)) {
@@ -1323,15 +2356,16 @@ int main(int argc, char **argv)
         } else if (!strncmp(line, "/mcp remove ", 12)) {
             if(vs_mcp_remove(&c,line+12)==0)successf("MCP server removed: %s\n",line+12);else errorf("MCP server not found: %s\n",line+12);
         } else if (!strcmp(line,"/mode") || !strcmp(line,"/mode status")) {
-            printf("mode=%s; phase=%s\n",vs_workflow_mode_name(c.workflow.mode),c.workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT?"awaiting plan acceptance":(vs_workflow_authorized(&c.workflow)?"executing":"idle"));
+            char sv[64];const char *sn=vs_tui_pref_load(NULL,"mode",sv,sizeof(sv))==0?vs_tui_exec_mode_name(vs_tui_exec_mode_parse(sv)):"unset";
+            printf("mode=%s (saved default=%s); phase=%s\n",vs_workflow_mode_name(c.workflow.mode),sn,c.workflow.phase==VS_WORKFLOW_AWAITING_ACCEPT?"awaiting plan acceptance":(vs_workflow_authorized(&c.workflow)?"executing":"idle"));
         } else if (!strncmp(line,"/mode ",6)) {
-            const char *mode=line+6;
-            if(!strcmp(mode,"auto"))c.workflow.mode=VS_MODE_AUTO;
-            else if(!strcmp(mode,"plan"))c.workflow.mode=VS_MODE_PLAN;
-            else if(!strcmp(mode,"manual"))c.workflow.mode=VS_MODE_MANUAL;
-            else {errorf("usage: /mode auto|plan|manual|status\n");continue;}
+            const char *mode=line+6;int m=vs_tui_exec_mode_parse(mode);
+            if(m<0){errorf("usage: /mode auto|plan|manual|status\n");continue;}
+            c.workflow.mode=(VSExecutionMode)m;
             c.workflow.action_approved=0;c.workflow.pending_request[0]=0;
             successf("execution mode=%s; pending plan acceptance is unchanged\n",vs_workflow_mode_name(c.workflow.mode));
+            if(vs_tui_pref_save(NULL,"mode",vs_tui_exec_mode_name(m))==0)printf("  Saved default mode to ~/.vibesolaris/tui.conf (Shift+Tab cycle stays session-only).\n");
+            else warnf("Could not save mode to ~/.vibesolaris/tui.conf; active for this session only.\n");
         } else if (!strcmp(line,"/plan")) {
             int j,k;
             if(!c.workflow.task_count)warnf("No plan is currently proposed. Execution authorization is not inferred from conversation text.\n");
@@ -1358,8 +2392,59 @@ int main(int argc, char **argv)
             else warnf("No proposed plan to reject or revise.\n");
         } else if (!strcmp(line,"/subagents")) {
             print_subagents(&c);
-        } else if (!strcmp(line, "/trace") || !strcmp(line,"/trace full")) {
-            int old=tui_output_mode;if(!strcmp(line,"/trace full"))tui_output_mode=2;cprintf(T_BOLD T_MAGENTA,"Activity trace\n");print_trace(&c);tui_output_mode=old;
+        } else if (!strcmp(line,"/expand-paste") || !strcmp(line,"/expand-paste last") || !strcmp(line,"/expand") || !strcmp(line,"/expand last")) {
+            int last=vs_tui_submitted_count();
+            if(last<1){warnf("No submitted messages to expand yet.\n");}
+            else {char *s=vs_tui_format_submitted_item(last);if(s){fputs(s,stdout);fflush(stdout);free(s);}}
+        } else if (!strcmp(line,"/mouse") || !strcmp(line,"/mouse status")) {
+            char mpath[1024];int saved=vs_tui_mouse_mode_load_file(NULL);const char *env=getenv("VS_TUI_MOUSE");
+            vs_tui_mouse_config_path(mpath,sizeof(mpath));
+            printf("mouse=%s active=%s supported=%s saved=%s (%s)%s%s\n",
+                   vs_tui_mouse_mode_name(tui_mouse_mode),tui_mouse_active?"yes":"no (idle prompt; enabled inside menus)",tui_mouse_supported()?"yes":"no",
+                   vs_tui_mouse_mode_name(saved),mpath,
+                   (env&&env[0])?" [VS_TUI_MOUSE env override active]":"",
+                   "  (Shift+drag or Option+drag selects terminal text; click dropdowns, menus, buttons, or Ctrl+O items)");
+        } else if (!strcmp(line,"/mouse on") || !strcmp(line,"/mouse off") || !strcmp(line,"/mouse auto")) {
+            tui_mouse_mode=!strcmp(line,"/mouse on")?1:(!strcmp(line,"/mouse off")?0:-1);
+            tui_dropdown_mouse_sync(0);
+            {
+                char mpath[1024];int saved_ok=0;const char *env=getenv("VS_TUI_MOUSE");
+                vs_tui_mouse_config_path(mpath,sizeof(mpath));
+                saved_ok=(vs_tui_mouse_mode_save_file(NULL,tui_mouse_mode)==0);
+                successf("mouse=%s (%s)\n",vs_tui_mouse_mode_name(tui_mouse_mode),
+                         tui_mouse_mode==1?"left-click at prompt opens message picker; click item expands":(tui_mouse_mode==0?"mouse reporting disabled":"mouse click enabled in menus, pickers and plan approval"));
+                if(saved_ok)printf("  Saved to %s (applies to future sessions).\n",mpath);
+                else warnf("Could not save mouse mode to %s; active for this session only.\n",mpath[0]?mpath:"~/.vibesolaris/tui.conf");
+                if(env&&env[0])warnf("Note: VS_TUI_MOUSE=%s in environment overrides the saved setting on next start.\n",env);
+            }
+        } else if (!strcmp(line,"/expand-paste pick") || !strcmp(line,"/expand pick")) {
+            tui_open_expand_picker(NULL,0,0,0,NULL);
+            continue;
+        } else if (!strcmp(line,"/expand-paste list") || !strcmp(line,"/expand list")) {
+            char *s=vs_tui_format_submitted_list();if(s){fputs(s,stdout);fflush(stdout);free(s);}
+        } else if (!strncmp(line,"/expand-paste ",13) || !strncmp(line,"/expand ",8)) {
+            const char *arg=!strncmp(line,"/expand-paste ",13)?line+13:line+8;
+            char *end=NULL;long idx;
+            while(*arg==' ')arg++;
+            idx=strtol(arg,&end,10);
+            while(end&&*end==' ')end++;
+            if(!arg[0]||!end||*end||idx<1||idx>vs_tui_submitted_count()){
+                warnf("Usage: /expand-paste [last|list|N]  (retained messages: 1-%d; latest is %d)\n",vs_tui_submitted_count(),vs_tui_submitted_count());
+            } else {
+                char *s=vs_tui_format_submitted_item((int)idx);if(s){fputs(s,stdout);fflush(stdout);free(s);}
+            }
+        } else if (!strcmp(line,"/trace")) {
+            print_trace(&c,tui_output_mode,0);
+        } else if (!strcmp(line,"/trace full")) {
+            print_trace(&c,2,0);
+        } else if (!strncmp(line,"/trace ",7)) {
+            unsigned long id=tui_trace_id(line+7);
+            if(id)print_trace(&c,2,id);
+            else warnf("Usage: /trace [N|full]\n");
+        } else if (!strcmp(line,"/copy") || !strcmp(line,"/copy print")) {
+            tui_copy_transcript(&c,!strcmp(line,"/copy print"));
+        } else if (!strncmp(line,"/copy ",6)) {
+            warnf("Usage: /copy [print]\n");
         } else if (!strncmp(line,"/permission ",12)) {
             char *arg=line+12;
             if(!strcmp(arg,"list")||!strcmp(arg,"")){
@@ -1509,20 +2594,242 @@ int main(int argc, char **argv)
                 warnf("Nothing to compact (agent history is empty)\n");
             }
         } else if (!strcmp(line,"/cost")) {
-            cprintf(T_BOLD T_BLUE, "Token Usage\n");
-            printf("  Input tokens:     %lu\n", c.conversation_input_tokens);
-            printf("  Output tokens:    %lu\n", c.conversation_output_tokens);
-            printf("  Total tokens:     %lu\n", c.conversation_total_tokens);
-            printf("  Responses:        %lu\n", c.conversation_usage_responses);
-            printf("  Provider input:   %ld\n", c.provider_input_tokens);
-            printf("  Provider output:  %ld\n", c.provider_output_tokens);
-            printf("  Provider total:   %ld\n", c.provider_total_tokens);
-            if (c.cache_enabled) {
-                printf("  Cache read:       %ld\n", c.provider_cache_read_tokens);
-                printf("  Cache write:      %ld\n", c.provider_cache_write_tokens);
-                printf("  Cached tokens:    %ld\n", c.provider_cached_tokens);
-                printf("  Conv. cached:     %lu\n", c.conversation_cached_tokens);
-                printf("  Conv. cache write:%lu\n", c.conversation_cache_write_tokens);
+            /* Enhanced cost reporting with pricing */
+            char *report = vs_generate_cost_report(&c);
+            if (report) {
+                printf("%s\n", report);
+                free(report);
+            } else {
+                /* Fallback to basic display */
+                cprintf(T_BOLD T_BLUE, "Token Usage\n");
+                printf("  Input tokens:     %lu\n", c.conversation_input_tokens);
+                printf("  Output tokens:    %lu\n", c.conversation_output_tokens);
+                printf("  Total tokens:     %lu\n", c.conversation_total_tokens);
+                printf("  Responses:        %lu\n", c.conversation_usage_responses);
+                printf("  Provider input:   %ld\n", c.provider_input_tokens);
+                printf("  Provider output:  %ld\n", c.provider_output_tokens);
+                printf("  Provider total:   %ld\n", c.provider_total_tokens);
+                if (c.cache_enabled) {
+                    printf("  Cache read:       %ld\n", c.provider_cache_read_tokens);
+                    printf("  Cache write:      %ld\n", c.provider_cache_write_tokens);
+                    printf("  Cached tokens:    %ld\n", c.provider_cached_tokens);
+                    printf("  Conv. cached:     %lu\n", c.conversation_cached_tokens);
+                    printf("  Conv. cache write:%lu\n", c.conversation_cache_write_tokens);
+                }
+            }
+        } else if (!strncmp(line,"/diff",5)) {
+            char *arg = line + 5;
+            while (*arg == ' ') arg++;
+
+            if (!strcmp(arg, "") || !strcmp(arg, "summary")) {
+                char *summary = vs_diff_summary(&c);
+                if (summary) {
+                    printf("%s\n", summary);
+                    free(summary);
+                }
+            } else if (!strcmp(arg, "tree") || !strcmp(arg, "working")) {
+                char *diff = vs_diff_working_tree(&c);
+                if (diff) {
+                    printf("%s\n", diff);
+                    free(diff);
+                }
+            } else if (!strncmp(arg, "file ", 5)) {
+                char *path = arg + 5;
+                char *diff = vs_diff_file(path, NULL);
+                if (diff) {
+                    printf("%s\n", diff);
+                    free(diff);
+                }
+            } else if (!strncmp(arg, "checkpoint ", 11)) {
+                char *checkpoint_id = arg + 11;
+                char *diff = vs_diff_since_checkpoint(&c, checkpoint_id);
+                if (diff) {
+                    printf("%s\n", diff);
+                    free(diff);
+                }
+            } else {
+                char *diff = vs_diff_working_tree(&c);
+                if (diff) {
+                    printf("%s\n", diff);
+                    free(diff);
+                }
+            }
+        } else if (!strncmp(line,"/security-review ",17) || !strcmp(line,"/security-review")) {
+            char *arg = strlen(line) > 16 ? line + 17 : ".";
+            char *scope = "recursive";
+            char *space = strchr(arg, ' ');
+            if (space) {
+                *space = 0;
+                scope = space + 1;
+            }
+            char *report = vs_security_review(arg, scope);
+            if (report) {
+                printf("%s\n", report);
+                free(report);
+            }
+        } else if (!strncmp(line,"/budget ",8)) {
+            char *arg = line + 8;
+            if (!strncmp(arg,"set ",4)) {
+                float limit = atof(arg + 4);
+                if (vs_cost_set_budget(&c, 0.0f, limit) == 0) {
+                    successf("Budget set: session limit $%.2f\n", limit);
+                } else {
+                    errorf("Failed to set budget\n");
+                }
+            } else if (!strcmp(arg,"status")) {
+                char *status = vs_cost_budget_status(&c);
+                if (status) {
+                    printf("%s\n", status);
+                    free(status);
+                }
+            } else {
+                errorf("usage: /budget set LIMIT | /budget status\n");
+            }
+        } else if (!strncmp(line,"/schedule ",10)) {
+            char *arg = line + 10;
+            if (!strncmp(arg,"add ",4)) {
+                /* Parse: /schedule add NAME "PROMPT" SCHEDULE */
+                char *name_start = arg + 4;
+                char *prompt_start = strchr(name_start, '"');
+                if (!prompt_start) {
+                    errorf("usage: /schedule add NAME \"PROMPT\" SCHEDULE\n");
+                    continue;
+                }
+                *prompt_start = 0;
+                char *name = name_start;
+                /* Trim name */
+                while (*name == ' ') name++;
+                char *name_end = name + strlen(name) - 1;
+                while (name_end > name && *name_end == ' ') *name_end-- = 0;
+
+                prompt_start++;
+                char *prompt_end = strchr(prompt_start, '"');
+                if (!prompt_end) {
+                    errorf("usage: /schedule add NAME \"PROMPT\" SCHEDULE\n");
+                    continue;
+                }
+                *prompt_end = 0;
+
+                char *schedule = prompt_end + 1;
+                while (*schedule == ' ') schedule++;
+
+                int id = vs_schedule_add(name, prompt_start, schedule);
+                if (id > 0) {
+                    vs_schedule_save();
+                    successf("Scheduled task added (ID: %d)\n", id);
+                } else {
+                    errorf("Failed to add scheduled task\n");
+                }
+            } else if (!strcmp(arg,"list")) {
+                char *list = vs_schedule_list();
+                if (list) {
+                    printf("%s\n", list);
+                    free(list);
+                }
+            } else if (!strncmp(arg,"remove ",7)) {
+                int id = atoi(arg + 7);
+                if (vs_schedule_remove(id) == 0) {
+                    vs_schedule_save();
+                    successf("Scheduled task removed\n");
+                } else {
+                    errorf("Task not found\n");
+                }
+            } else if (!strcmp(arg,"status")) {
+                char *status = vs_schedule_status();
+                if (status) {
+                    printf("%s\n", status);
+                    free(status);
+                }
+            } else if (!strcmp(arg,"check")) {
+                int executed = vs_schedule_check(&c);
+                successf("Checked scheduled tasks (%d executed)\n", executed);
+            } else {
+                errorf("usage: /schedule add|list|remove|status|check\n");
+            }
+        } else if (!strncmp(line,"/workflow ",10)) {
+            char *arg = line + 10;
+            if (!strncmp(arg,"run ",4)) {
+                char *path = arg + 4;
+                char *report = vs_workflow_run(&c, path);
+                if (report) {
+                    printf("%s\n", report);
+                    free(report);
+                }
+            } else if (!strncmp(arg,"validate ",9)) {
+                char *path = arg + 9;
+                char *report = vs_workflow_validate(path);
+                if (report) {
+                    printf("%s\n", report);
+                    free(report);
+                }
+            } else {
+                errorf("usage: /workflow run FILE | /workflow validate FILE\n");
+            }
+        } else if (!strncmp(line,"/rewind ",8)) {
+            int n_turns = atoi(line + 8);
+            if (n_turns <= 0) {
+                errorf("usage: /rewind N (where N > 0)\n");
+            } else {
+                if (vs_rewind(&c, n_turns) == 0) {
+                    successf("Rewound %d turns\n", n_turns);
+                } else {
+                    errorf("Failed to rewind (no checkpoint or invalid turn count)\n");
+                }
+            }
+        } else if (!strncmp(line,"/loop ",6)) {
+            char *arg = line + 6;
+            if (!strncmp(arg,"start ",6)) {
+                /* Parse: /loop start "prompt" interval [max_iterations] */
+                char *prompt_start = strchr(arg + 6, '"');
+                if (!prompt_start) {
+                    errorf("usage: /loop start \"prompt\" interval_seconds [max_iterations]\n");
+                    continue;
+                }
+                prompt_start++;
+                char *prompt_end = strchr(prompt_start, '"');
+                if (!prompt_end) {
+                    errorf("usage: /loop start \"prompt\" interval_seconds [max_iterations]\n");
+                    continue;
+                }
+                *prompt_end = 0;
+                char *interval_str = prompt_end + 1;
+                while (*interval_str == ' ') interval_str++;
+                int interval = atoi(interval_str);
+                int max_iter = 0;
+                char *max_str = strchr(interval_str, ' ');
+                if (max_str) max_iter = atoi(max_str + 1);
+
+                if (vs_loop_start(&c, prompt_start, interval, max_iter) == 0) {
+                    successf("Loop started\n");
+                } else {
+                    errorf("Failed to start loop\n");
+                }
+            } else if (!strcmp(arg,"stop")) {
+                if (vs_loop_stop(&c) == 0) {
+                    successf("Loop stopped\n");
+                } else {
+                    errorf("No loop is running\n");
+                }
+            } else if (!strcmp(arg,"pause")) {
+                if (vs_loop_pause(&c) == 0) {
+                    successf("Loop paused\n");
+                } else {
+                    errorf("No running loop to pause\n");
+                }
+            } else if (!strcmp(arg,"resume")) {
+                if (vs_loop_resume(&c) == 0) {
+                    successf("Loop resumed\n");
+                } else {
+                    errorf("No paused loop to resume\n");
+                }
+            } else if (!strcmp(arg,"status")) {
+                char *status = vs_loop_status(&c);
+                if (status) {
+                    printf("%s\n", status);
+                    free(status);
+                }
+            } else {
+                errorf("usage: /loop start|stop|pause|resume|status\n");
             }
         } else if (!strcmp(line,"/clear")) {
             vs_history_clear(&c);
@@ -1753,7 +3060,7 @@ int main(int argc, char **argv)
                                 vs_set_trace_callback(&c,live_trace,NULL);
                                 vs_set_stream_callback(&c,live_stream,NULL);
                                 char *a=fs_submitted&&vs_workflow_matches_plan_consent(&c,fs_line)
-                                    ?tui_accept_plan_and_resume(&c):tui_run_agent(&c,prompt,"VibeSolaris answer",0);
+                                    ?tui_accept_plan_and_resume_ex(&c,0):tui_run_agent_ex(&c,prompt,"VibeSolaris answer",0,0);
                                 free(delegated);
                                 vs_tui_compositor_end_streaming(&comp);
                                 if(a){
@@ -2317,10 +3624,13 @@ int main(int argc, char **argv)
         } else if (!strncmp(line, "/effort ", 8)) {
             /* /effort LEVEL — set effort level */
             char *level = line + 8;
-            int effort = vs_effort_from_string(level);
-            if (effort > 0) {
-                c.effort = effort;
-                successf("Effort set to %s\n", vs_effort_label(effort));
+            int effort = vs_tui_effort_parse(level);
+            if (effort >= 0 && effort <= 6) {
+                tui_effort = c.effort = effort;
+                if (vs_persist_settings(&c) == 0)
+                    successf("Effort set to %s (saved)\n", vs_effort_label(effort));
+                else
+                    warnf("Effort changed for this session, but shared settings could not be saved.\n");
             } else {
                 warnf("Unknown effort level: %s (use: low, medium, high, xhigh, max, ultracode)\n", level);
             }

@@ -272,6 +272,23 @@ Check the encrypted storage location with:
 /globalconfig status
 ```
 
+### Saved TUI preferences
+
+`~/.vibesolaris/tui.conf` stores user-level TUI preferences (file mode `0600`) that apply to new TUI sessions across projects:
+
+- `/mouse auto|on|off` — mouse click reporting (`mouse=...`); `VS_TUI_MOUSE` environment variable overrides per session.
+- `/colour auto|on|off` (or `/color`) — ANSI colour mode (`colour=...`); `--colour` / `--no-colour` CLI flags override for one session.
+- `/mode auto|plan|manual` — default execution mode (`mode=...`). Explicit `/mode` choices are saved; cycling with Shift+Tab stays session-only.
+- `/effort default|low|medium|high|xhigh|max|ultracode` — default reasoning effort (`effort=...`), sent as `reasoning_effort` when the model advertises support.
+
+Each command shows its saved value with `/mode status`, `/colour status`, `/effort status`, and `/mouse status`. Status commands, unrelated keys, and comments in `tui.conf` are preserved when any one setting changes.
+
+### Mouse clicks and expanding long messages
+
+- In `auto` mode (default), mouse clicks work inside the `/` command dropdown, recent-message picker (`Ctrl+O`), option menus, and the plan-approval buttons (`[ Accept ]`, `[ Reject ]`, `[ Defer ]`). Mouse reporting is enabled only while a menu is open, so normal terminal selection still works at the prompt.
+- `/mouse on` also enables clicking at the idle prompt (left click opens the recent-message picker); `/mouse off` disables mouse reporting entirely; `/mouse auto` restores menu-only mode. The choice is saved to `~/.vibesolaris/tui.conf` and restored on the next start. Set `VS_TUI_MOUSE=auto|on|off` in the environment to override the saved value temporarily (for example, per SSH session). Shift+drag or Option+drag still selects terminal text when mouse reporting is on.
+- Long submitted messages are echoed in full above the composer. Use `/expand-paste` (or `/expand`) to reprint the latest message, `/expand-paste list` to list the last 32 retained messages, `/expand-paste N` to reprint message `N`, or `/expand-paste pick` (or `Ctrl+O`) to open the clickable picker.
+
 ## Providers and models
 
 Built-in provider names are:
@@ -413,7 +430,8 @@ The GUI is intentionally pure Xlib. It does not load a web browser engine and do
 - Shift+Enter — insert a newline.
 - Ctrl/Meta+A — select all in the active text field/composer.
 - Ctrl/Meta+C — copy selected text to the X11 clipboard.
-- Ctrl/Meta+V — paste from the X11 clipboard.
+- Ctrl/Meta+V — paste text, PNG images, or local file URI lists from the X11 clipboard. Images and files appear as square, removable attachment cards above the message text; they are local pending attachments, not upload-progress indicators. Native macOS clipboard contents must be exposed by XQuartz for this shortcut to receive them.
+- Long composer text supports mouse-wheel scrolling and shows a scrollbar when it exceeds the visible text area. Editing or moving the caret restores caret-follow scrolling.
 - Ctrl/Meta+X — cut selected editable text.
 - Middle mouse button — paste the X11 PRIMARY selection.
 - Ctrl/Meta+L — clear composer.
@@ -614,6 +632,12 @@ Attachments, local tools, web and graphs:
 ```
 
 The TUI has a portable interactive composer: `Enter` submits, `Ctrl+J` inserts a newline, `Tab` completes `/` commands (when ambiguous, use Up/Down and Enter to insert a choice), and `Shift+Tab` cycles the visible `Auto`/`Plan` mode while idle. Up/Down recalls history while restoring the current draft after the newest entry. Left/Right move the cursor, `Ctrl+A`/`Ctrl+E` go to the start/end, Backspace/Delete edit at the cursor, `Ctrl+U` clears input, and `Ctrl+L` clears/redraws the screen. UTF-8 byte sequences are kept intact. The status line shows the working directory, provider/model, execution mode and pending attachment count. Use `/mode auto|plan|manual` or `/mode status` to inspect/change policy. Use `/attachments` to inspect pending file/image paths and sizes, `/attach-remove INDEX` to remove one, and `/clearattach` to remove all. Images are sent as native visual input to the selected provider; the dependency-free TUI does not render thumbnails.
+
+For TUI attachments:
+
+- On a local macOS desktop, press `Ctrl+V` or run `/paste-image` to attach a PNG image from the system clipboard. Terminal `Cmd+V` does not send image data to the TUI.
+- In a terminal supporting bracketed paste, paste absolute local file paths or local `file://` URIs, one per line, to attach existing readable files. Paste only the paths/URIs, without shell quotes or escapes; mixed prose, invalid paths and remote URLs remain text.
+- If clipboard access or bracketed paste is unavailable, save the image/file locally and use `/attach PATH`. Use `/attachments` to confirm the pending attachments before sending.
 
 `/subagent TASK` delegates a focused task synchronously. `/subagents` shows the current turn's bounded task list, nesting and outcome; activity is still visible in `/trace`. This view does not imply parallel worker scheduling or independent pause/resume. The interface is Claude Code-inspired, not full feature parity; redirected/non-TTY sessions remain plain text.
 
@@ -1065,7 +1089,7 @@ growth:
   drained so the child process cannot block merely because VibeSolaris stopped
   reading it.
 - Raw command capture remains bounded at 1 MiB, but command output sent back to the
-  model is compacted to about 96 KiB. A combined tool/MCP batch is bounded to about
+  model is compacted to about 256 KiB. A combined tool/MCP batch is bounded to about
   192 KiB. Large-file reads should use `start_line`/`max_lines` rather than relying
   on head/tail truncation.
 - Large text attachments are compacted to 4 MiB for model context while preserving
@@ -1088,7 +1112,7 @@ selected model for a dense internal working-state checkpoint and then discards t
 older raw intermediate exchanges. The checkpoint preserves important files, errors,
 tests, decisions and remaining work while dropping repeated protocol text and bulky
 logs. The checkpoint itself is bounded to 24 KiB and the recent un-compacted working
-set is bounded to roughly 96 KiB.
+set is bounded to roughly 256 KiB.
 
 Set `VIBESOLARIS_AGENT_COMPACT_ROUNDS=4..64` to change the interval, or `0` to
 disable semantic compaction. Compaction is an extra provider request at each
@@ -1301,7 +1325,11 @@ This prevents a model from confusing *describing a command* with *actually askin
 
 The GUI now includes an interactive force-directed project graph with file-dependency and C/C++ structure-field modes. Graph construction is implemented with native filesystem parsing rather than an external indexing service, and the same graph data is available to the coding agent and TUI. The TUI can print a compact graph summary or export Graphviz DOT.
 
-The agent now has native `web_search` and `web_fetch` tools. Search uses a lightweight HTML search endpoint by default (override with `VIBESOLARIS_SEARCH_URL`) and page fetches are converted to bounded text before entering model context. This lets Solaris hosts research current documentation without assuming a GNU/Linux browser or shell utility stack.
+The agent now has native `web_search` and `web_fetch` tools. Search uses **Tavily by default**, with DuckDuckGo HTML as a fallback if Tavily is unavailable. Page fetches are converted to bounded text before entering model context. This lets Solaris hosts research current documentation without assuming a GNU/Linux browser or shell utility stack.
+
+Tavily works in rate-limited keyless mode without configuration. For authenticated access, set `TAVILY_API_KEY` in the environment before launching VibeSolaris (for example, `export TAVILY_API_KEY='your-key'`). Keep the key out of source control. The application calls Tavily's REST API directly; no Tavily CLI or additional runtime is required.
+
+A nonempty `VIBESOLARIS_SEARCH_URL` explicitly overrides Tavily and selects a compatible HTML search endpoint instead. The first literal `%s` in that URL is replaced with the URL-encoded query; otherwise the encoded query is appended. Tavily credentials are never sent to this override or to the DuckDuckGo fallback.
 
 Terminal rendering is deliberately decoupled from retained agent/tool data. Large model prompts, command output, file dumps and traces are collapsed to short previews in compact mode instead of repainting thousands of lines. `/output compact|normal|full` controls the policy. The TUI also adds portable command history and `/` autocomplete, while the GUI adds slash suggestions, graph/web top-bar actions, bounded live activity previews, and local instant slash commands.
 

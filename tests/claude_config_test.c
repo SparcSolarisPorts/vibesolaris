@@ -24,6 +24,14 @@ int main(void){
     snprintf(src.oauth.client_id,sizeof(src.oauth.client_id),"openai-app");
     src.provider_anthropic_auth[VS_PROVIDER_CUSTOM]=1;
 
+    /* GUI and TUI must share the active connection and network settings. */
+    snprintf(src.provider.name,sizeof(src.provider.name),"custom");
+    src.provider.kind=VS_PROVIDER_CUSTOM;
+    src.provider.protocol=VS_PROTOCOL_ANTHROPIC;
+    snprintf(src.provider.model,sizeof(src.provider.model),"shared-model");
+    snprintf(src.proxy,sizeof(src.proxy),"http://localhost:8080");
+    src.proxy_enabled=1;
+
     /* encrypted-store serialization includes Claude tokens */
     enc=vs_config_serialize(&src);
     CHECK(enc&&strstr(enc,"claude_oauth_access_token=SECRET-AT-123"),"encrypted serialization includes Claude access token");

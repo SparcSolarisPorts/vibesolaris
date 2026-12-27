@@ -1,235 +1,220 @@
-/* SPDX-License-Identifier: Unlicense */
-/* Unit tests for conversation-level rewind (src/rewind.c). */
+/* Unit tests for checkpoint-based conversation rewind. */
 #include "vibesolaris.h"
+#include "rewind.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-static int tests = 0;
-static int passed = 0;
+static int tests_run;
+static int tests_passed;
 
-static void check(int cond, const char *msg) {
-    tests++;
-    if (cond) {
-        passed++;
-        printf("  ok: %s\n", msg);
-    } else {
-        printf("  FAIL: %s\n", msg);
+#define CHECK(condition) do { \
+    tests_run++; \
+    if (!(condition)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        return 0; \
+    } \
+    tests_passed++; \
+} while (0)
+
+static int make_temp_dir(char *path, size_t size) {
+    int result;
+    snprintf(path, size, "/tmp/vibesolaris-rewind-XXXXXX");
+    result = mkdtemp(path) != NULL;
+    if (result) {
+        char checkpoints[VS_MAX_PATH];
+        snprintf(checkpoints, sizeof(checkpoints), "%s/.vibesolaris", path);
+        if (mkdir(checkpoints, 0700) != 0) return 0;
+        snprintf(checkpoints, sizeof(checkpoints), "%s/.vibesolaris/checkpoints", path);
+        if (mkdir(checkpoints, 0700) != 0) return 0;
     }
+    return result;
+}
+
+static void remove_temp_tree(const char *dir) {
+    char path[VS_MAX_PATH];
+    snprintf(path, sizeof(path), "%s/.vibesolaris/checkpoints", dir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/.vibesolaris", dir);
+    rmdir(path);
+    rmdir(dir);
+}
+
+static int write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    if (fputs(text, f) == EOF) {
+        fclose(f);
+        return 0;
+    }
+    return fclose(f) == 0;
+}
+
+static int read_text(const char *path, char *buffer, size_t size) {
+    FILE *f = fopen(path, "r");
+    size_t n;
+    if (!f) return 0;
+    n = fread(buffer, 1, size - 1, f);
+    buffer[n] = '\0';
+    fclose(f);
+    return 1;
+}
+
+static void add_message(VSContext *ctx, int index) {
+    char role[32];
+    char content[64];
+    snprintf(role, sizeof(role), "role-%d", index);
+    snprintf(content, sizeof(content), "message-%d", index);
+    snprintf(ctx->agent_history[index].role,
+             sizeof(ctx->agent_history[index].role), "%s", role);
+    ctx->agent_history[index].content = strdup(content);
+    assert(ctx->agent_history[index].content != NULL);
+    ctx->agent_history_count = index + 1;
+}
+
+static int test_null_and_invalid_arguments(void) {
+    VSContext context;
+    VSRewindStore store;
+    memset(&context, 0, sizeof(context));
+    memset(&store, 0, sizeof(store));
+
+    CHECK(vs_get_checkpoint_path_for_turn(NULL, 0) == NULL);
+    CHECK(vs_get_checkpoint_path_for_turn(&context, -1) == NULL);
+    CHECK(vs_restore_from_checkpoint(NULL, "x") == -1);
+    CHECK(vs_restore_from_checkpoint(&context, NULL) == -1);
+    CHECK(vs_remove_last_messages(NULL, 1) == -1);
+    CHECK(vs_remove_last_messages(&context, 0) == -1);
+    CHECK(vs_remove_last_messages(&context, -1) == -1);
+    CHECK(vs_rewind(NULL, 1) == -1);
+    CHECK(vs_rewind(&context, 0) == -1);
+    CHECK(vs_rewind(&context, -1) == -1);
+    CHECK(vs_rewind_undo(&store, &context, 0) == -1);
+    return 1;
+}
+
+static int test_checkpoint_path(void) {
+    char dir[VS_MAX_PATH];
+    char path[VS_MAX_PATH];
+    char *found;
+    VSContext context;
+    memset(&context, 0, sizeof(context));
+
+    CHECK(make_temp_dir(dir, sizeof(dir)));
+    snprintf(context.cwd, sizeof(context.cwd), "%s", dir);
+    CHECK(vs_get_checkpoint_path_for_turn(&context, 4) == NULL);
+    snprintf(path, sizeof(path), "%s/.vibesolaris/checkpoints/turn_4.checkpoint", dir);
+    CHECK(write_text(path, ""));
+    found = vs_get_checkpoint_path_for_turn(&context, 4);
+    CHECK(found != NULL);
+    CHECK(found && strcmp(found, path) == 0);
+    free(found);
+    remove_temp_tree(dir);
+    return 1;
+}
+
+static int test_restore_checkpoint(void) {
+    char dir[VS_MAX_PATH];
+    char checkpoint[VS_MAX_PATH];
+    char target[VS_MAX_PATH];
+    char contents[128];
+    VSContext context;
+    char checkpoint_text[1024];
+
+    memset(&context, 0, sizeof(context));
+    CHECK(make_temp_dir(dir, sizeof(dir)));
+    snprintf(context.cwd, sizeof(context.cwd), "%s", dir);
+    snprintf(target, sizeof(target), "%s/restored.txt", dir);
+    CHECK(write_text(target, "before\n"));
+    snprintf(checkpoint, sizeof(checkpoint), "%s/checkpoint", dir);
+    snprintf(checkpoint_text, sizeof(checkpoint_text),
+             "FILE: %s\nSIZE: 8\n---\nrestored\n===\n", target);
+    CHECK(write_text(checkpoint, checkpoint_text));
+    CHECK(vs_restore_from_checkpoint(&context, checkpoint) == 0);
+    CHECK(read_text(target, contents, sizeof(contents)));
+    CHECK(strcmp(contents, "restored\n") == 0);
+    CHECK(vs_restore_from_checkpoint(&context, "/does/not/exist") == -1);
+    remove_temp_tree(dir);
+    return 1;
+}
+
+static int test_remove_last_messages(void) {
+    VSContext context;
+    memset(&context, 0, sizeof(context));
+    add_message(&context, 0);
+    add_message(&context, 1);
+    add_message(&context, 2);
+    add_message(&context, 3);
+    CHECK(context.agent_history_count == 4);
+    CHECK(vs_remove_last_messages(&context, 2) == 0);
+    CHECK(context.agent_history_count == 2);
+    CHECK(strcmp(context.agent_history[0].content, "message-0") == 0);
+    CHECK(vs_remove_last_messages(&context, 99) == 0);
+    CHECK(context.agent_history_count == 0);
+    return 1;
+}
+
+static int test_rewind_no_checkpoint(void) {
+    char dir[VS_MAX_PATH];
+    VSContext context;
+    memset(&context, 0, sizeof(context));
+    CHECK(make_temp_dir(dir, sizeof(dir)));
+    snprintf(context.cwd, sizeof(context.cwd), "%s", dir);
+    add_message(&context, 0);
+    add_message(&context, 1);
+    CHECK(vs_rewind(&context, 1) == -1);
+    CHECK(context.agent_history_count == 2);
+    vs_remove_last_messages(&context, 99);
+    remove_temp_tree(dir);
+    return 1;
+}
+
+static int test_successful_rewind(void) {
+    char dir[VS_MAX_PATH];
+    char checkpoint[VS_MAX_PATH];
+    char target[VS_MAX_PATH];
+    char contents[128];
+    char checkpoint_text[1024];
+    VSContext context;
+
+    memset(&context, 0, sizeof(context));
+    CHECK(make_temp_dir(dir, sizeof(dir)));
+    snprintf(context.cwd, sizeof(context.cwd), "%s", dir);
+    snprintf(target, sizeof(target), "%s/state.txt", dir);
+    CHECK(write_text(target, "new\n"));
+    snprintf(checkpoint, sizeof(checkpoint),
+             "%s/.vibesolaris/checkpoints/turn_1.checkpoint", dir);
+    snprintf(checkpoint_text, sizeof(checkpoint_text),
+             "FILE: %s\nSIZE: 8\n---\nold\n===\n", target);
+    CHECK(write_text(checkpoint, checkpoint_text));
+
+    /* Four messages represent two turns; rewinding one uses turn_1. */
+    add_message(&context, 0);
+    add_message(&context, 1);
+    add_message(&context, 2);
+    add_message(&context, 3);
+    CHECK(vs_rewind(&context, 1) == 0);
+    CHECK(context.agent_history_count == 2);
+    CHECK(read_text(target, contents, sizeof(contents)));
+    CHECK(strcmp(contents, "old\n") == 0);
+    vs_remove_last_messages(&context, 99);
+    remove_temp_tree(dir);
+    return 1;
 }
 
 int main(void) {
-    VSRewindStore store;
-    VSContext ctx;
-    char *result;
-
-    printf("Rewind tests:\n");
-
-    /* --- vs_rewind_init --- */
-    printf("  init:\n");
-    vs_rewind_init(&store);
-    check(store.marker_count == 0, "init clears marker_count");
-    check(store.undo_count == 0, "init clears undo_count");
-    check(store.undo_log_count == 0, "init clears undo_log_count");
-    check(store.last_history_count == 0, "init clears last_history_count");
-
-    /* --- vs_rewind_mark --- */
-    printf("  mark:\n");
-    store.last_history_count = 10;
-    int idx = vs_rewind_mark(&store, "test_marker");
-    check(idx == 0, "mark returns index 0");
-    check(store.marker_count == 1, "mark increments marker_count");
-    check(strcmp(store.markers[0].label, "test_marker") == 0, "mark sets label");
-    check(store.markers[0].history_count == 10, "mark records history_count");
-
-    /* Multiple markers */
-    store.last_history_count = 15;
-    idx = vs_rewind_mark(&store, "second");
-    check(idx == 1, "second mark returns index 1");
-    check(store.marker_count == 2, "two markers stored");
-
-    /* Default label */
-    store.last_history_count = 20;
-    idx = vs_rewind_mark(&store, "");
-    check(idx == 2, "empty label gets auto-generated name");
-    check(store.marker_count == 3, "three markers stored");
-
-    /* NULL label */
-    idx = vs_rewind_mark(&store, NULL);
-    check(idx == 3, "NULL label gets auto-generated name");
-    check(store.marker_count == 4, "four markers stored");
-
-    /* --- vs_rewind_undo --- */
-    printf("  undo:\n");
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.history_count = 5;
-    for (int i = 0; i < 5; i++) {
-        ctx.history[i].content = (char *)malloc(64);
-        snprintf(ctx.history[i].content, 64, "message %d", i);
-        ctx.history[i].bytes = strlen(ctx.history[i].content);
-        strncpy(ctx.history[i].role, "user", sizeof(ctx.history[i].role));
-    }
-    ctx.history_bytes = 0;
-    for (int i = 0; i < 5; i++) ctx.history_bytes += ctx.history[i].bytes;
-
-    store.last_history_count = ctx.history_count;
-    int removed = vs_rewind_undo(&store, &ctx, 2);
-    check(removed == 2, "undo removes 2 messages");
-    check(ctx.history_count == 3, "history_count reduced to 3");
-    check(store.undo_count == 1, "undo_count incremented");
-    check(store.undo_log_count == 1, "undo_log entry created");
-
-    /* Undo 1 message */
-    removed = vs_rewind_undo(&store, &ctx, 1);
-    check(removed == 1, "undo removes 1 message");
-    check(ctx.history_count == 2, "history_count reduced to 2");
-
-    /* Undo with n=0 defaults to 1 */
-    removed = vs_rewind_undo(&store, &ctx, 0);
-    check(removed == 1, "undo with n=0 removes 1 message");
-    check(ctx.history_count == 1, "history_count reduced to 1");
-
-    /* Undo more than available */
-    removed = vs_rewind_undo(&store, &ctx, 10);
-    check(removed == 1, "undo caps at available messages");
-    check(ctx.history_count == 0, "history_count is 0");
-
-    /* Undo with empty history */
-    removed = vs_rewind_undo(&store, &ctx, 1);
-    check(removed == 0, "undo with empty history returns 0");
-
-    /* Undo with NULL ctx */
-    removed = vs_rewind_undo(&store, NULL, 1);
-    check(removed == -1, "undo with NULL ctx returns -1");
-
-    /* Undo with NULL store */
-    removed = vs_rewind_undo(NULL, &ctx, 1);
-    check(removed == -1, "undo with NULL store returns -1");
-
-    /* --- vs_rewind_to_marker --- */
-    printf("  to_marker:\n");
-    vs_rewind_init(&store);
-    memset(&ctx, 0, sizeof(ctx));
-
-    /* Build history */
-    ctx.history_count = 10;
-    for (int i = 0; i < 10; i++) {
-        ctx.history[i].content = (char *)malloc(64);
-        snprintf(ctx.history[i].content, 64, "msg %d", i);
-        ctx.history[i].bytes = strlen(ctx.history[i].content);
-        strncpy(ctx.history[i].role, "user", sizeof(ctx.history[i].role));
-    }
-    ctx.history_bytes = 0;
-    for (int i = 0; i < 10; i++) ctx.history_bytes += ctx.history[i].bytes;
-
-    /* Set marker at history_count = 5 */
-    store.last_history_count = 5;
-    vs_rewind_mark(&store, "checkpoint_5");
-    store.last_history_count = ctx.history_count;
-
-    /* Rewind to marker */
-    removed = vs_rewind_to_marker(&store, &ctx, "checkpoint_5");
-    check(removed == 5, "rewind to marker removes 5 messages");
-    check(ctx.history_count == 5, "history_count at marker point");
-    check(store.marker_count == 0, "marker consumed after rewind");
-
-    /* Rewind to nonexistent marker */
-    removed = vs_rewind_to_marker(&store, &ctx, "nonexistent");
-    check(removed == -1, "rewind to nonexistent marker returns -1");
-
-    /* Rewind with NULL label */
-    removed = vs_rewind_to_marker(&store, &ctx, NULL);
-    check(removed == -1, "rewind with NULL label returns -1");
-
-    /* Rewind with NULL ctx */
-    removed = vs_rewind_to_marker(&store, NULL, "test");
-    check(removed == -1, "rewind with NULL ctx returns -1");
-
-    /* --- vs_rewind_list --- */
-    printf("  list:\n");
-    vs_rewind_init(&store);
-    store.last_history_count = 8;
-    vs_rewind_mark(&store, "alpha");
-    vs_rewind_mark(&store, "beta");
-    store.undo_count = 3;
-
-    result = vs_rewind_list(&store, 20);
-    check(result != NULL, "list returns non-NULL");
-    if (result) {
-        check(strstr(result, "alpha") != NULL, "list shows marker 'alpha'");
-        check(strstr(result, "beta") != NULL, "list shows marker 'beta'");
-        check(strstr(result, "markers") != NULL, "list shows marker count");
-        free(result);
-    }
-
-    /* List with NULL store */
-    result = vs_rewind_list(NULL, 10);
-    check(result != NULL, "list with NULL store returns non-NULL");
-    if (result) free(result);
-
-    /* --- vs_rewind_checkpoint_rollback --- */
-    printf("  checkpoint_rollback:\n");
-    VSCheckpointStore cp;
-    memset(&cp, 0, sizeof(cp));
-    int rc = vs_rewind_checkpoint_rollback(&store, &cp);
-    check(rc == -1, "checkpoint_rollback with empty store returns -1");
-
-    rc = vs_rewind_checkpoint_rollback(NULL, &cp);
-    check(rc == -1, "checkpoint_rollback with NULL store returns -1");
-
-    rc = vs_rewind_checkpoint_rollback(&store, NULL);
-    check(rc == -1, "checkpoint_rollback with NULL cp returns -1");
-
-    /* --- vs_rewind_clear --- */
-    printf("  clear:\n");
-    vs_rewind_clear(&store);
-    check(store.marker_count == 0, "clear resets marker_count");
-    check(store.undo_count == 0, "clear resets undo_count");
-    check(store.undo_log_count == 0, "clear resets undo_log_count");
-
-    vs_rewind_clear(NULL);
-    check(1, "clear with NULL store is safe");
-
-    /* --- Capacity limits --- */
-    printf("  capacity limits:\n");
-    check(VS_REWIND_MARKER_MAX == 64, "max markers is 64");
-    check(VS_REWIND_MARKER_LABEL_MAX == 128, "marker label max is 128");
-
-    /* --- Marker eviction --- */
-    printf("  marker eviction:\n");
-    vs_rewind_init(&store);
-    for (int i = 0; i < VS_REWIND_MARKER_MAX + 5; i++) {
-        store.last_history_count = i;
-        vs_rewind_mark(&store, "eviction_test");
-    }
-    check(store.marker_count == VS_REWIND_MARKER_MAX, "markers capped at max");
-
-    /* --- Edge cases --- */
-    printf("  edge cases:\n");
-    vs_rewind_init(&store);
-    memset(&ctx, 0, sizeof(ctx));
-
-    /* Undo on empty context */
-    ctx.history_count = 0;
-    store.last_history_count = 0;
-    removed = vs_rewind_undo(&store, &ctx, 1);
-    check(removed == 0, "undo on empty context returns 0");
-
-    /* Mark with empty store */
-    store.last_history_count = 0;
-    idx = vs_rewind_mark(&store, "empty");
-    check(idx == 0, "mark on empty store works");
-
-    /* List with 0 max_lines */
-    result = vs_rewind_list(&store, 0);
-    check(result != NULL, "list with 0 max_lines returns non-NULL");
-    if (result) free(result);
-
-    /* Cleanup */
-    for (int i = 0; i < ctx.history_count; i++) {
-        if (ctx.history[i].content) free(ctx.history[i].content);
-    }
-
-    printf("\nResult: %d/%d tests passed\n", passed, tests);
-    return (passed == tests) ? 0 : 1;
+    int ok = 1;
+    ok = test_null_and_invalid_arguments() && ok;
+    ok = test_checkpoint_path() && ok;
+    ok = test_restore_checkpoint() && ok;
+    ok = test_remove_last_messages() && ok;
+    ok = test_rewind_no_checkpoint() && ok;
+    ok = test_successful_rewind() && ok;
+    printf("rewind tests: %d/%d passed\n", tests_passed, tests_run);
+    return ok ? 0 : 1;
 }

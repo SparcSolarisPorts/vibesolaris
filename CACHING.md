@@ -30,7 +30,7 @@ Use:
 
 Normal completed turns are retained as real user/assistant messages and remain bounded to 48 messages / approximately 192 KiB. Very large individual messages are locally compacted and the oldest user/assistant pair is evicted when necessary.
 
-Autonomous tool work is different in 0.11.0. Intermediate tool cycles are kept in a separate ephemeral working history rather than being appended permanently. The recent working set is bounded to roughly 96 KiB, with individual intermediate messages bounded to 24 KiB.
+Autonomous tool work is different in 0.11.0. Intermediate tool cycles are kept in a separate ephemeral working history rather than being appended permanently. The recent working set is bounded to roughly 256 KiB, with individual intermediate messages bounded to 24 KiB.
 
 Every eight autonomous rounds by default, or earlier when the working set reaches about 75% of its budget, VibeSolaris issues an internal compaction request to the selected model. The result is a dense working-state checkpoint capped at 24 KiB. The raw intermediate exchanges are then dropped. The checkpoint is carried forward with the active task and latest tool result so the model retains important files, errors, decisions, test results and remaining work without repeatedly receiving every old compiler log and protocol reminder.
 

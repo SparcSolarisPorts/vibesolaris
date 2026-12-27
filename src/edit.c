@@ -77,13 +77,9 @@ char *vs_edit_file(const char *path, const char *search, const char *replace, in
     long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
 
-    if (fsize < 0 || fsize > (long)VS_EDIT_DIFF_MAX) {
+    if (fsize < 0) {
         fclose(f);
-        size_t sz = strlen(path) + 128;
-        result = (char *)malloc(sz);
-        if (!result) return NULL;
-        snprintf(result, sz, "ERROR: file too large for editing: %s (%ld bytes)", path, fsize);
-        return result;
+        return dupstr("ERROR: cannot determine file size for editing");
     }
 
     content = (char *)malloc((size_t)fsize + 1);

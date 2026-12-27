@@ -8,18 +8,55 @@
 # build.sh normally supplies these variables on the command line.
 
 CC = gcc
-CPPFLAGS = -Iinclude
+# Resolve optional dependency flags for direct `make` builds as well as build.sh.
+# OpenSSH is not used by the TUI; SSH support is terminal I/O only.
+PKG_CONFIG ?= pkg-config
+CURL_CFLAGS = $(shell $(PKG_CONFIG) --cflags libcurl 2>/dev/null)
+CRYPTO_CFLAGS = $(shell $(PKG_CONFIG) --cflags libcrypto 2>/dev/null)
+CURL_LIBS = $(shell $(PKG_CONFIG) --libs libcurl 2>/dev/null)
+CRYPTO_LIBS = $(shell $(PKG_CONFIG) --libs libcrypto 2>/dev/null)
+# XQuartz installations may omit xproto/kbproto .pc dependencies even though
+# the headers and libraries are present.  Keep pkg-config support, but provide
+# a Darwin/XQuartz fallback so the GUI does not inherit empty X11 flags.
+# Prefer a coherent X11 stack for both headers and libraries: never mix
+# Homebrew libX11 with XQuartz libXtst (which also fails on XTest.h).  When
+# pkg-config lacks xtst and XQuartz provides XTest.h + libXtst, use /opt/X11.
+X11_PC_BOTH = $(shell $(PKG_CONFIG) --exists x11 xtst 2>/dev/null && echo yes || echo no)
+X11_XQ_FULL = $(shell test -f /opt/X11/include/X11/extensions/XTest.h && ls /opt/X11/lib/libXtst.* >/dev/null 2>&1 && echo yes || echo no)
+ifeq ($(X11_PC_BOTH),yes)
+X11_CFLAGS = $(shell $(PKG_CONFIG) --cflags x11)
+X11_XTST_CFLAGS = $(shell $(PKG_CONFIG) --cflags xtst)
+X11_PKG_LIBS = $(shell $(PKG_CONFIG) --libs x11 xtst)
+else ifeq ($(X11_XQ_FULL),yes)
+X11_CFLAGS = -I/opt/X11/include
+X11_XTST_CFLAGS = -I/opt/X11/include
+X11_PKG_LIBS = -L/opt/X11/lib -lX11 -lXtst
+else
+X11_CFLAGS = $(shell $(PKG_CONFIG) --cflags x11 2>/dev/null)
+X11_XTST_CFLAGS = $(shell $(PKG_CONFIG) --cflags xtst 2>/dev/null)
+X11_PKG_LIBS = $(shell $(PKG_CONFIG) --libs x11 2>/dev/null) -lXtst
+endif
+X11_LOCAL_CFLAGS = $(X11_CFLAGS)
+X11_LOCAL_LIBS = $(X11_PKG_LIBS)
+CPPFLAGS = -Iinclude $(CURL_CFLAGS) $(CRYPTO_CFLAGS)
 CFLAGS = -O2 -Wall -pthread
 LDFLAGS =
+X11_LIBS = $(X11_PKG_LIBS)
+
+ifeq ($(strip $(CURL_LIBS)),)
 CURL_LIBS = -lcurl
+endif
+ifeq ($(strip $(CRYPTO_LIBS)),)
 CRYPTO_LIBS = -lcrypto
-X11_LIBS = -lX11 -lXtst
-CU_X11_DEFS = -DHAVE_X11 -I/usr/openwin/include
+endif
+CU_X11_DEFS = -DHAVE_X11 $(X11_CFLAGS) $(X11_XTST_CFLAGS)
 THREAD_LIBS = -pthread
 
-CORE = src/util.o src/project_md.o src/utf8.o src/http.o src/web.o src/graph.o src/config.o src/secure_config.o src/sha256.o src/oauth.o src/mcp.o src/provider.o src/agent.o src/subagent.o src/workflow.o src/coordinator.o src/tool_executor.o src/skill.o src/memory.o src/todo.o src/edit.o src/glob.o src/grep.o src/notebook.o src/monitor.o src/multi_edit.o src/lsp.o src/permission.o src/task.o src/slash.o src/tool_search.o src/hooks.o src/checkpoint.o src/auto_mode.o src/agent_team.o src/plugin.o src/code_review.o src/init_cmd.o src/keybindings.o src/settings.o src/project_index.o src/tui_theme.o src/tui_suggestions.o src/tui_editor.o src/reasoning.o src/rewind.o src/loop.o src/workflow_engine.o src/cross_session.o src/phase9.o src/project_state.o src/conversation.o src/markdown.o src/stream_sanitize.o
+CORE = src/util.o src/project_md.o src/utf8.o src/http.o src/web.o src/graph.o src/config.o src/secure_config.o src/sha256.o src/oauth.o src/mcp.o src/provider.o src/agent.o src/subagent.o src/workflow.o src/coordinator.o src/tool_executor.o src/skill.o src/memory.o src/todo.o src/edit.o src/glob.o src/grep.o src/notebook.o src/monitor.o src/multi_edit.o src/lsp.o src/permission.o src/task.o src/slash.o src/tool_search.o src/hooks.o src/checkpoint.o src/auto_mode.o src/agent_team.o src/plugin.o src/code_review.o src/init_cmd.o src/keybindings.o src/settings.o src/project_index.o src/tui_theme.o src/tui_suggestions.o src/tui_editor.o src/reasoning.o src/rewind.o src/cost.o src/loop.o src/diff.o src/config_stubs.o src/security_review.o src/workflow_json.o src/schedule.o src/token_budget.o src/compaction.o src/retry.o src/workflow_engine.o src/cross_session.o src/phase9.o src/project_state.o src/conversation.o src/markdown.o src/stream_sanitize.o src/model_capabilities.o src/async_tools.o src/protocol.o
 
-all: vibesolaris vibesolaris-gui
+# The default build is the SSH-friendly TUI and does not require X11.
+# Build the optional desktop frontend explicitly with `make vibesolaris-gui`.
+all: vibesolaris
 
 # The Wayland and Cocoa backends use only external commands, so they link
 # into both binaries without adding library dependencies.  The non-X11
@@ -27,8 +64,8 @@ all: vibesolaris vibesolaris-gui
 vibesolaris: $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o src/tui.o src/tui_stream.o src/tui_compositor.o
 	$(CC) $(LDFLAGS) -o vibesolaris $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o src/tui.o src/tui_stream.o src/tui_compositor.o $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS)
 
-vibesolaris-gui: $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o src/gui_scroll.o
-	$(CC) $(LDFLAGS) -o vibesolaris-gui $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o src/gui_scroll.o $(CURL_LIBS) $(CRYPTO_LIBS) $(X11_LIBS) $(THREAD_LIBS)
+vibesolaris-gui: $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o src/gui_scroll.o src/gui_layout.o
+	$(CC) $(LDFLAGS) -o vibesolaris-gui $(CORE) src/computer_use.o src/computer_use_wayland.o src/computer_use_cocoa.o src/gui.o src/gui_scroll.o src/gui_layout.o $(CURL_LIBS) $(CRYPTO_LIBS) $(X11_LIBS) $(THREAD_LIBS)
 
 src/util.o: src/util.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/util.c -o src/util.o
@@ -90,11 +127,14 @@ src/tui_stream.o: src/tui_stream.c src/tui_stream.h
 src/tui_compositor.o: src/tui_compositor.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/tui_compositor.c -o src/tui_compositor.o
 
-src/gui.o: src/gui.c include/vibesolaris.h src/stream_sanitize.h src/gui_scroll.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/gui.c -o src/gui.o
+src/gui.o: src/gui.c src/gui_auth.inc src/gui_integrations.inc src/gui_chrome.inc src/gui_attachments.inc include/vibesolaris.h src/stream_sanitize.h src/gui_scroll.h src/gui_layout.h
+	$(CC) $(CPPFLAGS) $(X11_CFLAGS) $(CFLAGS) -c src/gui.c -o src/gui.o
 
 src/gui_scroll.o: src/gui_scroll.c src/gui_scroll.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/gui_scroll.c -o src/gui_scroll.o
+
+src/gui_layout.o: src/gui_layout.c src/gui_layout.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/gui_layout.c -o src/gui_layout.o
 
 src/stream_sanitize.o: src/stream_sanitize.c src/stream_sanitize.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/stream_sanitize.c -o src/stream_sanitize.o
@@ -201,8 +241,35 @@ src/reasoning.o: src/reasoning.c include/vibesolaris.h
 src/rewind.o: src/rewind.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/rewind.c -o src/rewind.o
 
-src/loop.o: src/loop.c include/vibesolaris.h
+src/cost.o: src/cost.c include/vibesolaris.h include/cost.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/cost.c -o src/cost.o
+
+src/loop.o: src/loop.c include/vibesolaris.h include/loop.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/loop.c -o src/loop.o
+
+src/diff.o: src/diff.c include/vibesolaris.h include/diff.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/diff.c -o src/diff.o
+
+src/config_stubs.o: src/config_stubs.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/config_stubs.c -o src/config_stubs.o
+
+src/security_review.o: src/security_review.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/security_review.c -o src/security_review.o
+
+src/workflow_json.o: src/workflow_json.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/workflow_json.c -o src/workflow_json.o
+
+src/schedule.o: src/schedule.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/schedule.c -o src/schedule.o
+
+src/token_budget.o: src/token_budget.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/token_budget.c -o src/token_budget.o
+
+src/compaction.o: src/compaction.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/compaction.c -o src/compaction.o
+
+src/retry.o: src/retry.c include/vibesolaris.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/retry.c -o src/retry.o
 
 src/workflow_engine.o: src/workflow_engine.c include/vibesolaris.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/workflow_engine.c -o src/workflow_engine.o
@@ -273,19 +340,19 @@ test-conversation:
 test-claude-oauth:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/oauth_claude_test.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-oauth-claude-test
 	/tmp/vibesolaris-oauth-claude-test
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/claude_provider_test.c src/provider.c src/project_state.c src/workflow.c src/reasoning.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-claude-provider-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/claude_provider_test.c src/provider.c src/project_state.c src/workflow.c src/reasoning.c src/model_capabilities.c src/cost.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-claude-provider-test
 	/tmp/vibesolaris-claude-provider-test
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/claude_config_test.c src/config.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-claude-config-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/claude_config_test.c src/config.c src/config_stubs.c src/settings.c src/utf8.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-claude-config-test
 	/tmp/vibesolaris-claude-config-test
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/custom_anthropic_agent_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-custom-anthropic-agent-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/custom_anthropic_agent_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/cost.c src/model_capabilities.c src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-custom-anthropic-agent-test
 	/tmp/vibesolaris-custom-anthropic-agent-test
 
 test-provider-cache:
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_cache_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-provider-cache-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_cache_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/cost.c src/model_capabilities.c src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-provider-cache-test
 	/tmp/vibesolaris-provider-cache-test
 
 test-provider-body-json:
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_body_json_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-provider-body-json-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_body_json_test.c src/provider.c $(AGENT_SRCS) $(AGENT_MCP_STUB) src/cost.c src/model_capabilities.c src/oauth.c src/sha256.c $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-provider-body-json-test
 	/tmp/vibesolaris-provider-body-json-test
 
 # Synthetic streaming benchmark; opt-in only, never part of `make test`.
@@ -294,11 +361,11 @@ bench-stream:
 	/tmp/vibesolaris-stream-bench
 
 test-provider-stream:
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_stream_sse_test.c src/provider.c src/project_state.c src/workflow.c src/reasoning.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-provider-stream-sse-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_stream_sse_test.c src/provider.c src/project_state.c src/workflow.c src/reasoning.c src/model_capabilities.c src/cost.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-provider-stream-sse-test
 	/tmp/vibesolaris-provider-stream-sse-test
 
 test-provider-malformed:
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_malformed_response_test.c src/provider.c src/project_state.c src/workflow.c src/reasoning.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-provider-malformed-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/provider_malformed_response_test.c src/provider.c src/project_state.c src/workflow.c src/reasoning.c src/cost.c src/model_capabilities.c src/oauth.c src/sha256.c -o /tmp/vibesolaris-provider-malformed-test
 	/tmp/vibesolaris-provider-malformed-test
 
 test-trace-concurrency:
@@ -312,6 +379,14 @@ test-utf8-sanitize:
 test-agent-provider-error:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_provider_error_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-provider-error-test
 	/tmp/vibesolaris-agent-provider-error-test
+
+test-agent-script-directive:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_script_directive_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-script-directive-test
+	/tmp/vibesolaris-agent-script-directive-test
+
+test-agent-steering:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_steering_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-steering-test
+	/tmp/vibesolaris-agent-steering-test
 
 test-agent-gate-repair:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/agent_gate_repair_test.c $(AGENT_SRCS) $(AGENT_MCP_STUB) $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-agent-gate-repair-test
@@ -337,6 +412,27 @@ test-stream-sanitize:
 test-gui-scroll:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/gui_scroll_test.c src/gui_scroll.c -o /tmp/vibesolaris-gui-scroll-test
 	/tmp/vibesolaris-gui-scroll-test
+
+test-gui-layout:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/gui_layout_test.c src/gui_layout.c -o /tmp/vibesolaris-gui-layout-test
+	/tmp/vibesolaris-gui-layout-test
+
+# Headless regressions for the actual GUI helpers; no running X server needed.
+.PHONY: test-gui-integrations test-gui-render test-gui-headless
+test-gui-integrations:
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(X11_CFLAGS) tests/gui_integrations_test.c -o /tmp/vibesolaris-gui-integrations-test
+	/tmp/vibesolaris-gui-integrations-test
+
+test-gui-render:
+	python3 tests/gui_attachments_test.py
+	python3 tests/gui_message_rows_test.py
+	python3 tests/gui_input_test.py
+	python3 tests/gui_auth_test.py
+	python3 tests/gui_response_test.py
+	python3 tests/gui_paste_test.py
+	python3 tests/gui_redraw_test.py
+
+test-gui-headless: test-gui-layout test-gui-scroll test-gui-integrations test-gui-render
 
 test-todo:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/todo_test.c src/todo.c -o /tmp/vibesolaris-todo-test
@@ -462,6 +558,13 @@ test-goal: $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/comput
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/goal_test.c $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-goal-test
 	@d=$$(mktemp -d /tmp/vs-goal.XXXXXX) || exit 1; trap 'rm -rf "$$d"' 0 1 2 3 15; HOME="$$d" /tmp/vibesolaris-goal-test
 
+# Full shared GUI/TUI initialization and persistence, with no real user config.
+.PHONY: test-shared-settings
+test-shared-settings: $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/shared_settings_test.c $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS) -o /tmp/vibesolaris-shared-settings-test
+	python3 tests/shared_settings_test.py
+	@d=$$(mktemp -d /tmp/vs-shared-settings.XXXXXX) || exit 1; trap 'rm -rf "$$d"' 0 1 2 3 15; HOME="$$d" VIBESOLARIS_GLOBAL_CONFIG_DIR="$$d/shared" VIBESOLARIS_AUTO_DREAM=0 /tmp/vibesolaris-shared-settings-test
+
 test-settings:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/settings_test.c src/settings.c $(AGENT_MCP_STUB) -o /tmp/vibesolaris-settings-test
 	/tmp/vibesolaris-settings-test
@@ -486,13 +589,46 @@ test-tui-slash:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/tui_slash_test.c src/tui_suggestions.c -o /tmp/vibesolaris-tui-slash-test
 	/tmp/vibesolaris-tui-slash-test
 
-test-tui-editor:
+test-tui-attachment-paste:
+	CC="$(CC)" python3 tests/tui_attachment_paste_test.py
+
+test-tui-editor: test-tui-attachment-paste
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/tui_editor_test.c src/tui_editor.c -o /tmp/vibesolaris-tui-editor-test
 	/tmp/vibesolaris-tui-editor-test
+
+test-tui-choose: vibesolaris
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/tui_choose_mouse_test.c $(CORE) src/computer_use_stub.o src/computer_use_wayland.o src/computer_use_cocoa.o src/tui_stream.o src/tui_compositor.o -o /tmp/vibesolaris-tui-choose-test $(CURL_LIBS) $(CRYPTO_LIBS) $(THREAD_LIBS)
+	/tmp/vibesolaris-tui-choose-test
 
 test-reasoning:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/reasoning_test.c src/reasoning.c -o /tmp/vibesolaris-reasoning-test
 	/tmp/vibesolaris-reasoning-test
+
+# Focused unit tests for cost, token budgeting, model capabilities, retries,
+# protocol construction, and asynchronous tool scaffolding.
+test-cost:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/cost_test.c src/cost.c -o /tmp/vibesolaris-cost-test
+	/tmp/vibesolaris-cost-test
+
+test-token-budget:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/token_budget_test.c src/token_budget.c -o /tmp/vibesolaris-token-budget-test
+	/tmp/vibesolaris-token-budget-test
+
+test-model-capabilities:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/model_capabilities_test.c src/model_capabilities.c -o /tmp/vibesolaris-model-capabilities-test
+	/tmp/vibesolaris-model-capabilities-test
+
+test-retry:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/retry_test.c src/retry.c -o /tmp/vibesolaris-retry-test
+	/tmp/vibesolaris-retry-test
+
+test-protocol:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/protocol_test.c src/protocol.c src/model_capabilities.c -o /tmp/vibesolaris-protocol-test
+	/tmp/vibesolaris-protocol-test
+
+test-async-tools:
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/async_tools_test.c src/async_tools.c $(THREAD_LIBS) -o /tmp/vibesolaris-async-tools-test
+	/tmp/vibesolaris-async-tools-test
 
 test-rewind:
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/rewind_test.c src/rewind.c $(AGENT_MCP_STUB) -o /tmp/vibesolaris-rewind-test
@@ -519,10 +655,10 @@ test-phase9:
 	/tmp/vibesolaris-phase9-test
 
 # No X11, libcurl or libcrypto link dependencies.
-test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-todo test-edit test-memory test-skill test-mcp-junie test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-reasoning test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation test-trace-concurrency test-utf8-sanitize
+test-basic: test-keybindings test-provider-stream test-tui-stream test-stream-sanitize test-gui-scroll test-gui-layout test-todo test-edit test-memory test-skill test-mcp-junie test-coordinator test-tool-executor test-glob test-grep test-notebook test-monitor test-multi-edit test-lsp test-permission test-markdown test-task test-checkpoint test-dream test-auto-mode test-agent-team test-plugin test-code-review test-init-cmd test-settings test-hooks-extended test-project-index test-tui-theme test-tui-suggestions test-tui-slash test-tui-editor test-tui-choose test-reasoning test-cost test-token-budget test-model-capabilities test-retry test-protocol test-async-tools test-rewind test-security-review test-loop test-workflow-engine test-cross-session test-phase9 test-computer-use-macos test-project-state test-conversation test-trace-concurrency test-utf8-sanitize
 
 # No X11, but these targets link libcurl and libcrypto.
-test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed test-provider-body-json test-agent-provider-error test-agent-gate-repair test-project-md
+test-headless-deps: test-goal test-agent test-agent-extended-tools test-agent-plan-deferral test-agent-auto-plan-rearm test-subagent test-workflow test-claude-oauth test-provider-cache test-provider-malformed test-provider-body-json test-agent-provider-error test-agent-gate-repair test-project-md test-agent-script-directive test-agent-steering
 
 test-headless: test-basic test-headless-deps
 

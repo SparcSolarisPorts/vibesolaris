@@ -164,6 +164,30 @@ int main(void) {
     vs_markdown_print(NULL, 0);
     check(1, "NULL text tolerated");
 
+    /* --- intraword underscores (CommonMark: identifiers are not italics) --- */
+    doc = "function_call_output requires call_id on previous_response_id";
+    n = vs_markdown_layout(doc, lines, 256);
+    check(n == 1 && lines[0].run_count == 1 && lines[0].runs[0].style == VS_MD_RUN_PLAIN &&
+          lines[0].runs[0].len == (int)strlen(doc), "API identifiers keep underscores and are not italicised");
+
+    doc = "snake_case and _real italic_ and call_tool_name";
+    n = vs_markdown_layout(doc, lines, 256);
+    {
+        int found_it = 0, i, all_covered = 1;
+        for (i = 0; i < lines[0].run_count; i++) {
+            if (lines[0].runs[i].style == VS_MD_RUN_ITALIC) {
+                if (lines[0].runs[i].len == (int)strlen("real italic") && !strncmp(lines[0].runs[i].text, "real italic", (int)strlen("real italic"))) found_it++;
+                else all_covered = 0;
+            }
+        }
+        check(n == 1 && found_it == 1 && all_covered && line_covers_source(doc, &lines[0], doc, strlen(doc)),
+              "standalone _italic_ works while surrounding snake_case stays literal");
+    }
+    doc = "a_b_c _x_ y_z";
+    n = vs_markdown_layout(doc, lines, 256);
+    check(n == 1 && line_covers_source(doc, &lines[0], doc, strlen(doc)) &&
+          strstr("a_b_c _x_ y_z", "a_b_c") != NULL, "short identifier underscores preserve source coverage");
+
     printf("\nResult: %d/%d tests passed\n", passed, tests);
     return (passed == tests) ? 0 : 1;
 }

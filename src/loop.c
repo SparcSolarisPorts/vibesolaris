@@ -1,205 +1,239 @@
-/* SPDX-License-Identifier: Unlicense */
-/* VibeSolaris Loop — Scheduled recurring prompt execution */
-/*
- * Mirrors Claude Code's /loop command: run a prompt on a recurring schedule.
- * A background thread sleeps for the specified interval, then executes the
- * prompt via vs_chat and appends the result to the conversation history.
- *
- * Minimum interval is 60 seconds to prevent excessive API usage.
- * Maximum 16 concurrent loops.
- */
-
+/* Loop command implementation */
 #include "vibesolaris.h"
+#include "loop.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <pthread.h>
 #include <unistd.h>
 
-#define VS_LOOP_MIN_INTERVAL 60   /* minimum interval in seconds */
-#define VS_LOOP_MAX_INTERVAL (3600*24) /* maximum interval: 24 hours */
-
-/* ---- Internal helpers ---- */
-
-static char *lp_dupstr(const char *s)
-{
-    size_t n = s ? strlen(s) : 0;
-    char *p = (char *)malloc(n + 1);
-    if (!p) return NULL;
-    if (s) memcpy(p, s, n);
-    p[n] = 0;
-    return p;
+/* Initialize loop system */
+void vs_loop_init(VSContext *c) {
+    if (!c) return;
+    c->loop_prompt = NULL;
+    c->loop_interval_seconds = 0;
+    c->loop_state = 0; /* stopped */
+    c->loop_start_time = 0;
+    c->loop_iteration_count = 0;
+    c->loop_last_execution = 0;
+    c->loop_max_iterations = 0;
 }
 
-/* Background thread that monitors active loops */
-static void *vs_loop_thread_func(void *arg)
-{
-    VSContext *ctx = (VSContext *)arg;
-    if (!ctx) return NULL;
-
-    while (!ctx->cancel_requested) {
-        int any_active = 0;
-        time_t now = time(NULL);
-
-        for (int i = 0; i < ctx->loop_count; i++) {
-            VSLoopEntry *loop = &ctx->loops[i];
-            if (!loop->active) continue;
-            any_active = 1;
-
-            time_t elapsed = (time_t)(now - loop->last_run);
-            if (loop->last_run > 0 && elapsed >= (time_t)loop->interval_seconds) {
-                /* Execute the loop prompt */
-                char *result = vs_chat(ctx, loop->prompt);
-                if (result) {
-                    /* Append result to history */
-                    vs_history_add(ctx, "loop", result);
-                    free(result);
-                    loop->run_count++;
-                    loop->last_run = (long)time(NULL);
-                    loop->last_result = (loop->run_count % 4 == 0) ?
-                        loop->last_result : loop->run_count - 1;
-                }
-            }
-        }
-
-        /* Sleep for 10 seconds between checks */
-        for (int s = 0; s < 10 && !ctx->cancel_requested; s++) {
-            sleep(1);
-        }
-
-        /* If no active loops, keep running but sleep longer */
-        if (!any_active) {
-            for (int s = 0; s < 30 && !ctx->cancel_requested; s++) {
-                sleep(1);
-            }
-        }
-    }
-    return NULL;
+/* Shutdown loop system (alias for cleanup) */
+void vs_loop_shutdown(VSContext *c) {
+    vs_loop_cleanup(c);
 }
 
-/* ---- Public API ---- */
+/* Start a loop */
+int vs_loop_start(VSContext *c, const char *prompt, int interval_seconds, int max_iterations) {
+    if (!c || !prompt || interval_seconds <= 0) return -1;
 
-void vs_loop_init(VSContext *ctx)
-{
-    if (!ctx) return;
-    memset(ctx->loops, 0, sizeof(ctx->loops));
-    ctx->loop_count = 0;
-    ctx->loop_thread_active = 0;
-}
-
-int vs_loop_add(VSContext *ctx, const char *prompt, int interval_seconds)
-{
-    if (!ctx || !prompt) return -1;
-
-    /* Enforce minimum interval */
-    if (interval_seconds < VS_LOOP_MIN_INTERVAL)
-        interval_seconds = VS_LOOP_MIN_INTERVAL;
-    if (interval_seconds > VS_LOOP_MAX_INTERVAL)
-        interval_seconds = VS_LOOP_MAX_INTERVAL;
-
-    /* Find a free slot */
-    int slot = -1;
-    for (int i = 0; i < VS_MAX_LOOPS; i++) {
-        if (!ctx->loops[i].active) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) return -1;  /* No free slots */
-
-    VSLoopEntry *loop = &ctx->loops[slot];
-    memset(loop, 0, sizeof(*loop));
-    loop->id = ctx->loop_next_id++;
-    loop->active = 1;
-    loop->interval_seconds = interval_seconds;
-    snprintf(loop->prompt, sizeof(loop->prompt), "%s", prompt);
-    loop->last_run = (long)time(NULL);
-    loop->run_count = 0;
-    ctx->loop_count++;
-
-    /* Start the background thread if not already running */
-    if (!ctx->loop_thread_active) {
-        ctx->loop_thread_active = 1;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_create(&ctx->loop_thread, &attr, vs_loop_thread_func, ctx);
-        pthread_attr_destroy(&attr);
+    /* Check if loop is already running */
+    if (c->loop_state == 1) { /* 1 = running */
+        fprintf(stderr, "Loop already running. Stop it first.\n");
+        return -1;
     }
 
-    return loop->id;
-}
+    /* Initialize loop configuration */
+    free(c->loop_prompt);
+    c->loop_prompt = strdup(prompt);
+    c->loop_interval_seconds = interval_seconds;
+    c->loop_state = 1; /* running */
+    c->loop_start_time = time(NULL);
+    c->loop_iteration_count = 0;
+    c->loop_last_execution = 0;
+    c->loop_max_iterations = max_iterations;
 
-int vs_loop_remove(VSContext *ctx, int id)
-{
-    if (!ctx) return -1;
-
-    for (int i = 0; i < VS_MAX_LOOPS; i++) {
-        if (ctx->loops[i].active && ctx->loops[i].id == id) {
-            ctx->loops[i].active = 0;
-            ctx->loop_count--;
-            return 0;
-        }
+    fprintf(stderr, "Loop started: '%s' every %d seconds\n", prompt, interval_seconds);
+    if (max_iterations > 0) {
+        fprintf(stderr, "Will run for %d iterations\n", max_iterations);
+    } else {
+        fprintf(stderr, "Will run indefinitely (use /loop stop to end)\n");
     }
-    return -1;  /* Not found */
-}
 
-int vs_loop_stop_all(VSContext *ctx)
-{
-    if (!ctx) return -1;
-    for (int i = 0; i < VS_MAX_LOOPS; i++) {
-        if (ctx->loops[i].active) {
-            ctx->loops[i].active = 0;
-        }
-    }
-    ctx->loop_count = 0;
     return 0;
 }
 
-char *vs_loop_list(VSContext *ctx, int max_lines)
-{
-    if (!ctx) return lp_dupstr("No loop context initialized");
+/* Stop the current loop */
+int vs_loop_stop(VSContext *c) {
+    if (!c) return -1;
 
-    char *buf = (char *)malloc(4096);
-    if (!buf) return NULL;
-
-    int pos = 0;
-    int lines = 0;
-    int active_count = 0;
-
-    for (int i = 0; i < VS_MAX_LOOPS; i++) {
-        if (ctx->loops[i].active) active_count++;
+    if (c->loop_state == 0) { /* 0 = stopped */
+        fprintf(stderr, "No loop is running\n");
+        return -1;
     }
 
-    pos += snprintf(buf + pos, 4096 - pos,
-                    "Loops: %d active, %d total runs\n",
-                    active_count, ctx->loop_count);
-    lines++;
+    /* Stop the loop */
+    fprintf(stderr, "Loop stopped after %d iterations\n", c->loop_iteration_count);
+    c->loop_state = 0; /* stopped */
+    free(c->loop_prompt);
+    c->loop_prompt = NULL;
 
-    if (active_count == 0) {
-        pos += snprintf(buf + pos, 4096 - pos, "No active loops.\n");
-        return buf;
-    }
-
-    for (int i = 0; i < VS_MAX_LOOPS && lines < max_lines; i++) {
-        VSLoopEntry *loop = &ctx->loops[i];
-        if (!loop->active) continue;
-
-        pos += snprintf(buf + pos, 4096 - pos,
-                        "  [ID:%d] every %ds: \"%s\" (runs: %d)\n",
-                        loop->id, loop->interval_seconds,
-                        loop->prompt, loop->run_count);
-        if (pos >= 4080) break;
-        lines++;
-    }
-
-    return buf;
+    return 0;
 }
 
-void vs_loop_shutdown(VSContext *ctx)
-{
-    if (!ctx) return;
-    vs_loop_stop_all(ctx);
-    ctx->loop_thread_active = 0;
+/* Pause the current loop */
+int vs_loop_pause(VSContext *c) {
+    if (!c) return -1;
+
+    if (c->loop_state != 1) { /* 1 = running */
+        fprintf(stderr, "No running loop to pause\n");
+        return -1;
+    }
+
+    c->loop_state = 2; /* paused */
+    fprintf(stderr, "Loop paused\n");
+    return 0;
+}
+
+/* Resume a paused loop */
+int vs_loop_resume(VSContext *c) {
+    if (!c) return -1;
+
+    if (c->loop_state != 2) { /* 2 = paused */
+        fprintf(stderr, "No paused loop to resume\n");
+        return -1;
+    }
+
+    c->loop_state = 1; /* running */
+    fprintf(stderr, "Loop resumed\n");
+    return 0;
+}
+
+/* Get loop status */
+char *vs_loop_status(VSContext *c) {
+    char *status;
+    long elapsed;
+    int hours, minutes, seconds;
+    const char *state_str;
+    char last_run_str[64];
+
+    if (!c) return NULL;
+
+    status = malloc(1024);
+    if (!status) return NULL;
+
+    if (c->loop_state == 0) { /* stopped */
+        snprintf(status, 1024, "No loop is running");
+        return status;
+    }
+
+    state_str = (c->loop_state == 1) ? "running" : "paused";
+    elapsed = time(NULL) - c->loop_start_time;
+    hours = elapsed / 3600;
+    minutes = (elapsed % 3600) / 60;
+    seconds = elapsed % 60;
+
+    if (c->loop_last_execution > 0) {
+        long ago = time(NULL) - c->loop_last_execution;
+        snprintf(last_run_str, sizeof(last_run_str), "%ld seconds ago", ago);
+    } else {
+        snprintf(last_run_str, sizeof(last_run_str), "never");
+    }
+
+    snprintf(status, 1024,
+        "Loop Status:\n"
+        "  State: %s\n"
+        "  Prompt: %s\n"
+        "  Interval: %d seconds\n"
+        "  Iterations: %d%s%s\n"
+        "  Elapsed: %02d:%02d:%02d\n"
+        "  Last run: %s",
+        state_str,
+        c->loop_prompt ? c->loop_prompt : "N/A",
+        c->loop_interval_seconds,
+        c->loop_iteration_count,
+        (c->loop_max_iterations > 0) ? " / " : "",
+        (c->loop_max_iterations > 0) ? "" : "",
+        hours, minutes, seconds,
+        last_run_str
+    );
+
+    if (c->loop_max_iterations > 0) {
+        /* The maximum belongs on the Iterations line, not at the end of the report. */
+        char fixed_status[1024];
+        snprintf(fixed_status, sizeof(fixed_status),
+            "Loop Status:\n"
+            "  State: %s\n"
+            "  Prompt: %s\n"
+            "  Interval: %d seconds\n"
+            "  Iterations: %d / %d\n"
+            "  Elapsed: %02d:%02d:%02d\n"
+            "  Last run: %s",
+            state_str,
+            c->loop_prompt ? c->loop_prompt : "N/A",
+            c->loop_interval_seconds,
+            c->loop_iteration_count,
+            c->loop_max_iterations,
+            hours, minutes, seconds,
+            last_run_str);
+        memcpy(status, fixed_status, sizeof(fixed_status));
+        status[1023] = '\0';
+    }
+
+    return status;
+}
+
+/* Check if loop needs execution */
+int vs_loop_needs_execution(VSContext *c) {
+    long now;
+
+    if (!c) return 0;
+
+    if (c->loop_state != 1) return 0; /* 1 = running */
+
+    now = time(NULL);
+
+    /* Check if max iterations reached */
+    if (c->loop_max_iterations > 0 &&
+        c->loop_iteration_count >= c->loop_max_iterations) {
+        vs_loop_stop(c);
+        return 0;
+    }
+
+    /* Check if interval has elapsed */
+    if (now - c->loop_last_execution >= c->loop_interval_seconds) {
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Execute one loop iteration */
+int vs_loop_execute_iteration(VSContext *c) {
+    char *result;
+
+    if (!c) return -1;
+
+    if (c->loop_state != 1) return -1; /* 1 = running */
+
+    fprintf(stderr, "\n=== Loop iteration %d ===\n", c->loop_iteration_count + 1);
+    fprintf(stderr, "Executing: %s\n", c->loop_prompt);
+
+    /* Execute the prompt via agent */
+    /* Note: vs_agent_turn is declared in vibesolaris.h */
+    extern char *vs_agent_turn(VSContext *c, const char *user);
+    result = vs_agent_turn(c, c->loop_prompt);
+
+    if (result) {
+        fprintf(stderr, "Result: %s\n", result);
+        free(result);
+    }
+
+    /* Update state */
+    c->loop_iteration_count++;
+    c->loop_last_execution = time(NULL);
+
+    fprintf(stderr, "=== Loop iteration complete ===\n\n");
+
+    return 0;
+}
+
+/* Cleanup loop resources */
+void vs_loop_cleanup(VSContext *c) {
+    if (!c) return;
+
+    free(c->loop_prompt);
+    c->loop_prompt = NULL;
+    c->loop_state = 0; /* stopped */
 }

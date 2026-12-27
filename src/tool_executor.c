@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include "thread_stack.h"
 #include <time.h>
 #include <signal.h>
 #include <unistd.h>
@@ -180,6 +181,28 @@ void vs_tool_executor_init(VSToolExecutor *exec)
     exec->timeout_seconds = 0;
 }
 
+/* Closing "]]" of a directive, ignoring "]]" inside quoted values (e.g. a
+ * shell heredoc or Python snippet containing [[1,2],[3,4]]). */
+static const char *job_directive_end(const char *d)
+{
+    const char *q=d+2;
+    while(*q){
+        if(*q=='"'){
+            q++;
+            while(*q){
+                if(*q=='\\'&&q[1]){q+=2;continue;}
+                if(*q=='"'){q++;break;}
+                q++;
+            }
+            if(!*q)return NULL;
+            continue;
+        }
+        if(q[0]==']'&&q[1]==']')return q;
+        q++;
+    }
+    return NULL;
+}
+
 int vs_tool_executor_parse_jobs(VSToolExecutor *exec, const char *answer)
 {
     const char *p = answer;
@@ -195,7 +218,7 @@ int vs_tool_executor_parse_jobs(VSToolExecutor *exec, const char *answer)
         if (d && (!m || d < m)) { dir = d; is_mcp = 0; }
         else { dir = m; is_mcp = 1; }
 
-        const char *end = strstr(dir, "]]");
+        const char *end = job_directive_end(dir);
         if (!end) break;
 
         size_t len = (size_t)(end + 2 - dir);
@@ -240,7 +263,7 @@ void vs_tool_executor_run_parallel(VSToolExecutor *exec, VSContext *ctx)
                 args[parallel_count]->timeout_seconds = exec->timeout_seconds;
 
                 pthread_t tid;
-                if (pthread_create(&tid, NULL, tool_job_thread, args[parallel_count]) == 0) {
+                if (vs_thread_create_large_stack(&tid, tool_job_thread, args[parallel_count]) == 0) {
                     threads[parallel_count] = tid;
                     parallel_count++;
                 } else {

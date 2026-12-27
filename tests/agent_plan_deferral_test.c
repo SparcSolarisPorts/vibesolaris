@@ -28,7 +28,7 @@ char *vs_chat(VSContext*c,const char*prompt){
     if(chats==3)return d("[[VS_PLAN title=\"Grounded change\" tasks=\"1|0|-|Make the change\"]]");
     if(chats==4){
         if(strstr(prompt,"has NOT been adopted")&&strstr(prompt,"only 1 read-only")&&strstr(prompt,"deferral 2 of 3"))defer2_seen=1;
-        snprintf(b,sizeof(b),"[[VS_TOOL list path=\"%s\" depth=\"1\" limit=\"5\"]]",root);return d(b);}
+        snprintf(b,sizeof(b),"[[VS_TOOL list path=\"%s\" depth=\"1\" limit=\"6\"]]",root);return d(b);}
     if(chats==5)return d("[[VS_PLAN title=\"Grounded change\" tasks=\"1|0|-|Make the change\"]]");
     if(chats==6){
         return d("[[VS_TOOL run task_id=\"1\" cmd=\"printf ok\"]]");}

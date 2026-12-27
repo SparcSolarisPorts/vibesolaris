@@ -53,6 +53,35 @@ int main(void)
     check(n >= 10, "/pro narrows to the provider/protocol family");
     check(all_start_with(names, descs, n, "/pro"), "/pro matches all start with /pro");
 
+    /* Newly added conversation-copy and trace completion entries. */
+    n = vs_tui_slash_match("/copy", names, descs, 256);
+    check(n == 2 && strcmp(names[0], "/copy") == 0 &&
+          strcmp(names[1], "/copy print") == 0,
+          "/copy suggests the command and print subcommand");
+    check(strstr(vs_tui_slash_desc("/copy print"), "print") != NULL,
+          "/copy print has a copy description");
+    n = vs_tui_slash_match("/trace", names, descs, 256);
+    check(n == 2 && strcmp(names[0], "/trace") == 0 &&
+          strcmp(names[1], "/trace full") == 0,
+          "/trace suggests the command and full subcommand");
+    check(strstr(vs_tui_slash_desc("/trace full"), "event number") != NULL &&
+          strstr(vs_tui_slash_desc("/trace full"), "full") != NULL,
+          "/trace description documents event number and full output");
+
+    n = vs_tui_slash_match("/expand-paste", names, descs, 256);
+    check(n == 4 && strcmp(names[0], "/expand-paste") == 0 &&
+          strcmp(names[1], "/expand-paste last") == 0 &&
+          strcmp(names[2], "/expand-paste list") == 0 &&
+          strcmp(names[3], "/expand-paste pick") == 0,
+          "/expand-paste suggests the command, last, list and pick subcommands");
+    check(strstr(vs_tui_slash_desc("/expand-paste"), "in full") != NULL,
+          "/expand-paste has a helpful description");
+
+    n = vs_tui_slash_match("/mouse", names, descs, 256);
+    check(n == 5 && strcmp(names[0], "/mouse") == 0 &&
+          strcmp(names[1], "/mouse auto") == 0,
+          "/mouse suggests command and mode subcommands");
+
     /* Single-candidate filter for space-free prefixes. */
     n = vs_tui_slash_match("/usage", names, descs, 256);
     check(n == 1 && strcmp(names[0], "/usage") == 0, "exact entry matches exactly itself");

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
+#include "thread_stack.h"
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -251,6 +252,7 @@ int vs_coordinator_spawn(VSCoordinator *coord, VSContext *parent, const char *ta
 
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+    pthread_attr_setstacksize(&attr, (size_t)VS_THREAD_LARGE_STACK_SIZE);
     if (pthread_create(&agent->thread, &attr, coordinator_thread_entry, ta) != 0) {
         agent->status = VS_AGENT_STATUS_FAILED;
         agent->thread_active = 0;

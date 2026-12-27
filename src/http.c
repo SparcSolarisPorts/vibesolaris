@@ -158,28 +158,32 @@ static void apply_proxy_opts(CURL *c,VSContext *ctx){
     vs_proxy_redacted(ctx,redacted,sizeof(redacted));snprintf(tracebuf,sizeof(tracebuf),"routing HTTP request via %s",redacted);vs_trace(ctx,"proxy",tracebuf);
 }
 
-char *vs_http_post_capture_ctx(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,char *session_id,size_t session_cap){
+static char *http_post_capture_options(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,char *session_id,size_t session_cap,size_t max_bytes,long timeout,int max_attempts){
     int attempt;
+    if(!url||!*url)return NULL;
+    if(max_bytes<4096)max_bytes=4096;
+    if(max_bytes>(size_t)VS_MAX_HTTP_RESPONSE)max_bytes=(size_t)VS_MAX_HTTP_RESPONSE;
     if(status)*status=0;
     if(session_id&&session_cap)session_id[0]=0;
-    for(attempt=1;attempt<=VS_HTTP_MAX_ATTEMPTS;attempt++){
+    for(attempt=1;attempt<=max_attempts;attempt++){
         CURL *c;struct curl_slist *h=0;Buf b;HdrCtx hc;int i;CURLcode rc;
-        b.cap=8192;b.max=(size_t)VS_MAX_HTTP_RESPONSE;b.n=0;b.overflow=0;b.p=(char*)malloc(b.cap);if(!b.p)return NULL;b.p[0]=0;
+        b.cap=8192;if(b.cap>max_bytes+1)b.cap=max_bytes+1;b.max=max_bytes;b.n=0;b.overflow=0;b.p=(char*)malloc(b.cap);if(!b.p)return NULL;b.p[0]=0;
         hc.session=session_id;hc.cap=session_cap;
         c=curl_easy_init();if(!c){free(b.p);return NULL;}
         for(i=0;i<nheaders;i++){struct curl_slist *nh=curl_slist_append(h,headers[i]);if(!nh){curl_slist_free_all(h);curl_easy_cleanup(c);free(b.p);return NULL;}h=nh;}
         curl_easy_setopt(c,CURLOPT_URL,url);curl_easy_setopt(c,CURLOPT_HTTPHEADER,h);curl_easy_setopt(c,CURLOPT_POSTFIELDS,body?body:"");
         curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,wr);curl_easy_setopt(c,CURLOPT_WRITEDATA,&b);curl_easy_setopt(c,CURLOPT_HEADERFUNCTION,hdrwr);curl_easy_setopt(c,CURLOPT_HEADERDATA,&hc);
         apply_common_opts(c,ctx);apply_proxy_opts(c,ctx);
+        if(timeout>0){curl_easy_setopt(c,CURLOPT_TIMEOUT,timeout);curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,timeout<10?timeout:10L);}
         if(ctx&&vs_cancel_requested(ctx)){curl_slist_free_all(h);curl_easy_cleanup(c);free(b.p);vs_trace(ctx,"cancel","HTTP request cancelled before transfer");return NULL;}
         rc=curl_easy_perform(c);if(status)curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,status);
         if(rc==CURLE_OK){curl_slist_free_all(h);curl_easy_cleanup(c);return b.p;}
         if(ctx){
             long code=0;curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code);
-            if(attempt<VS_HTTP_MAX_ATTEMPTS&&code==0&&b.overflow==0&&retryable_transport_error(rc)&&!(vs_cancel_requested(ctx)&&rc==CURLE_ABORTED_BY_CALLBACK)){
+            if(attempt<max_attempts&&code==0&&b.overflow==0&&retryable_transport_error(rc)&&!(vs_cancel_requested(ctx)&&rc==CURLE_ABORTED_BY_CALLBACK)){
                 char tracebuf[1200];
                 trace_transport_diagnostics(c,ctx,"request",rc);
-                snprintf(tracebuf,sizeof(tracebuf),"no response received; retrying (%d/%d) after %lds",attempt+1,VS_HTTP_MAX_ATTEMPTS,(long)http_attempt_pause(attempt));
+                snprintf(tracebuf,sizeof(tracebuf),"no response received; retrying (%d/%d) after %lds",attempt+1,max_attempts,(long)http_attempt_pause(attempt));
                 vs_trace(ctx,"http-retry",tracebuf);
                 curl_slist_free_all(h);curl_easy_cleanup(c);free(b.p);
                 sleep((unsigned)http_attempt_pause(attempt));
@@ -187,13 +191,20 @@ char *vs_http_post_capture_ctx(VSContext *ctx,const char *url,const char *header
                 continue;
             }
             if(vs_cancel_requested(ctx)&&rc==CURLE_ABORTED_BY_CALLBACK){char tracebuf[1200];snprintf(tracebuf,sizeof(tracebuf),"HTTP request cancelled by user");vs_trace(ctx,"cancel",tracebuf);}
-            else if(b.overflow){char tracebuf[1200];snprintf(tracebuf,sizeof(tracebuf),"HTTP response exceeded %lu MiB safety limit",(unsigned long)(VS_MAX_HTTP_RESPONSE/(1024U*1024U)));vs_trace(ctx,"limit",tracebuf);}
+            else if(b.overflow){char tracebuf[1200];snprintf(tracebuf,sizeof(tracebuf),"HTTP response exceeded %lu byte safety limit",(unsigned long)max_bytes);vs_trace(ctx,"limit",tracebuf);}
             else trace_transport_diagnostics(c,ctx,"request",rc);
         }
         curl_slist_free_all(h);curl_easy_cleanup(c);free(b.p);
         return NULL;
     }
     return NULL;
+}
+char *vs_http_post_capture_ctx(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,char *session_id,size_t session_cap){
+    return http_post_capture_options(ctx,url,headers,nheaders,body,status,session_id,session_cap,VS_MAX_HTTP_RESPONSE,0,VS_HTTP_MAX_ATTEMPTS);
+}
+/* Search and other small requests must not inherit model-generation retries. */
+char *vs_http_post_bounded_ctx(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,size_t max_bytes,long timeout){
+    return http_post_capture_options(ctx,url,headers,nheaders,body,status,NULL,0,max_bytes,timeout>0?timeout:20,1);
 }
 int vs_http_post_stream_ctx(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,VSHTTPChunkCallback callback,void *userdata){
     int attempt;

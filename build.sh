@@ -28,17 +28,17 @@ linux_dep_help() {
     echo ""
     echo "Linux build dependencies are missing. Install the development packages, then run ./build.sh again."
     if command -v dnf >/dev/null 2>&1; then
-        echo "  Fedora/RHEL/Rocky/Alma: sudo dnf install gcc make pkgconf-pkg-config libcurl-devel libX11-devel openssl-devel"
+        echo "  Fedora/RHEL/Rocky/Alma: sudo dnf install gcc make pkgconf-pkg-config libcurl-devel libX11-devel libXtst-devel openssl-devel"
     elif command -v yum >/dev/null 2>&1; then
-        echo "  RHEL/CentOS (yum):      sudo yum install gcc make pkgconfig libcurl-devel libX11-devel openssl-devel"
+        echo "  RHEL/CentOS (yum):      sudo yum install gcc make pkgconfig libcurl-devel libX11-devel libXtst-devel openssl-devel"
     elif command -v apt-get >/dev/null 2>&1; then
-        echo "  Debian/Ubuntu:          sudo apt-get install build-essential pkg-config libcurl4-openssl-dev libx11-dev libssl-dev"
+        echo "  Debian/Ubuntu:          sudo apt-get install build-essential pkg-config libcurl4-openssl-dev libx11-dev libxtst-dev libssl-dev"
     elif command -v zypper >/dev/null 2>&1; then
         echo "  openSUSE/SLES:          sudo zypper install gcc make pkg-config libcurl-devel libX11-devel libopenssl-devel"
     elif command -v pacman >/dev/null 2>&1; then
-        echo "  Arch Linux:             sudo pacman -S --needed base-devel pkgconf curl libx11 openssl"
+        echo "  Arch Linux:             sudo pacman -S --needed base-devel pkgconf curl libx11 libxtst openssl"
     else
-        echo "  Required: C compiler, make, libcurl headers/library, OpenSSL libcrypto headers/library, and X11 headers/library for the GUI."
+        echo "  Required: C compiler, make, libcurl headers/library, OpenSSL libcrypto headers/library, and X11 + Xtst headers/libraries (libX11 + libXtst) for the GUI."
     fi
     echo ""
     echo "For a TUI-only build, X11 is optional: VS_NO_GUI=1 ./build.sh"
@@ -75,7 +75,8 @@ darwin_dep_help() {
     echo "  Current macOS: install Xcode Command Line Tools, libcurl/OpenSSL development files, and XQuartz for the GUI."
     if command -v brew >/dev/null 2>&1; then
         echo "  Homebrew example: brew install pkg-config curl openssl@3"
-        echo "  X11 GUI: install XQuartz (or set VS_NO_GUI=1 for the TUI only)."
+        echo "  X11 GUI: install XQuartz (provides X11+Xtst in /opt/X11), or brew install libxtst for Homebrew X11."
+        echo "  (Mixing Homebrew libX11 with XQuartz libXtst is avoided automatically; set VS_NO_GUI=1 for TUI only.)"
     elif command -v port >/dev/null 2>&1; then
         echo "  MacPorts example: sudo port install curl openssl3 pkgconfig xorg-libX11"
     else
@@ -121,11 +122,15 @@ EOC
     if [ "$want_gui" = yes ]; then
         cat > "$src" <<'EOC'
 #include <X11/Xlib.h>
-int main(void) { Display *d = XOpenDisplay((char*)0); if (d) XCloseDisplay(d); return 0; }
+#include <X11/extensions/XTest.h>
+int main(void) { Display *d = XOpenDisplay((char*)0); if (d) { XTestFakeMotionEvent(d, -1, 0, 0, 0); XCloseDisplay(d); } return 0; }
 EOC
         if ! $cc $cppflags $cflags "$src" $ldflags $x11_libs -o "$bin" >/dev/null 2>&1; then
-            echo "ERROR: cannot compile/link an X11 test with $cc." >&2
-            echo "       Missing X11/Xlib.h, libX11, or matching compiler/library flags." >&2
+            echo "ERROR: cannot compile/link an X11 + Xtst (XTest) test with $cc." >&2
+            echo "       Need X11/Xlib.h, X11/extensions/XTest.h, libX11 and libXtst from the SAME X11 install." >&2
+            if [ "$HOST_OS" = Darwin ]; then
+                echo "       Homebrew X11 without libxtst: brew install libxtst (or use XQuartz /opt/X11 which has both)." >&2
+            fi
             rm -f "$src" "$bin"
             return 3
         fi
@@ -271,7 +276,7 @@ build_one() {
             LDFLAGS="$user_ldflags" \
             CURL_LIBS="$curl_libs" \
             CRYPTO_LIBS="$crypto_libs" \
-            X11_LIBS="$x11_libs" all)
+            X11_LIBS="$x11_libs" vibesolaris vibesolaris-gui)
     else
         (cd "$ROOT" && make \
             CC="$cc" \
@@ -382,19 +387,41 @@ fi
 [ -n "$CRYPTO_LIBS" ] || CRYPTO_LIBS='-lcrypto'
 [ -n "$X11_LIBS" ] || X11_LIBS='-lX11'
 
-# The X11 Computer Use backend calls XTestFake* entry points, so libXtst must
-# be linked in addition to libX11.  Append it unless the caller already took
-# care of it through VS_X11_LIBS.
+# The X11 Computer Use backend calls XTestFake* entry points, so libXtst and
+# X11/extensions/XTest.h must be linked/compiled in addition to libX11.
+# Never mix two X11 installations: e.g. on macOS with Homebrew libx11 but
+# without Homebrew libxtst, prefer the complete XQuartz stack in /opt/X11
+# (both headers and libraries) over appending an unresolvable bare -lXtst
+# or linking XQuartz libXtst against Homebrew libX11 (two libX11 copies).
+XTST_PC_OK=0
+if [ -n "$PC" ] && $PC --exists xtst 2>/dev/null; then XTST_PC_OK=1; fi
+XQUARTZ_XTST_OK=0
+if [ -f /opt/X11/include/X11/extensions/XTest.h ] && [ -f /opt/X11/include/X11/Xlib.h ] && ls /opt/X11/lib/libXtst.* >/dev/null 2>&1; then
+    XQUARTZ_XTST_OK=1
+fi
+if [ -z "${VS_X11_LIBS:-}" ] && [ -z "${VS_X11_CFLAGS:-}" ]; then
+    if [ "$XTST_PC_OK" -eq 0 ] && [ "$XQUARTZ_XTST_OK" -eq 1 ]; then
+        if [ "$HOST_OS" = Darwin ] || [ "${X11_LIBS#*homebrew}" != "$X11_LIBS" ]; then
+            echo "== X11: Homebrew xtst not found; using complete XQuartz X11 stack in /opt/X11 =="
+            X11_CFLAGS="-I/opt/X11/include"
+            X11_LIBS="-L/opt/X11/lib -lX11 -lXtst"
+        fi
+    fi
+fi
+
 case "$X11_LIBS" in
     *Xtst*) ;;
     *)
-        if [ -n "$PC" ] && $PC --exists xtst 2>/dev/null; then
+        if [ "$XTST_PC_OK" -eq 1 ]; then
             X11_LIBS="$X11_LIBS `$PC --libs xtst`"
         else
             X11_LIBS="$X11_LIBS -lXtst"
         fi
         ;;
 esac
+if [ -z "$X11_CFLAGS" ] && [ "$XTST_PC_OK" -eq 0 ] && [ "$XQUARTZ_XTST_OK" -eq 1 ]; then
+    X11_CFLAGS="-I/opt/X11/include"
+fi
 CPPFLAGS="-Iinclude $CURL_CFLAGS $CRYPTO_CFLAGS $X11_CFLAGS ${VS_CPPFLAGS:-}"
 
 WANT_GUI=yes

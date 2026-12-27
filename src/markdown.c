@@ -72,9 +72,17 @@ static void md_parse_inline(VSMDLine *ln, const char *s, int len, int base)
                 md_add_run(ln, VS_MD_RUN_BOLD, s + i + 2, j - i - 2, base + i + 2);
                 i = j + 2; plain_start = i; continue;
             }
-        } else if ((ch == '*' || ch == '_') && i + 1 < len && !isspace((unsigned char)s[i + 1])) {
+        } else if ((ch == '*' || ch == '_') && i + 1 < len && !isspace((unsigned char)s[i + 1]) &&
+                   !(ch == '_' && i > 0 && (isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_'))) {
             int j = i + 1;
+            /* Underscore emphasis must not start or end inside an identifier
+             * (CommonMark intraword rule: function_call_output, call_id, etc.). */
             while (j < len && s[j] != ch) j++;
+            while (j < len && ch == '_' && s[j] == '_' && j + 1 < len &&
+                   (isalnum((unsigned char)s[j + 1]) || s[j + 1] == '_')) {
+                j++;
+                while (j < len && s[j] != ch) j++;
+            }
             if (j < len && j > i + 1 && !isspace((unsigned char)s[j - 1])) {
                 md_flush_plain(ln, s + plain_start, i - plain_start, base + plain_start);
                 md_add_run(ln, VS_MD_RUN_ITALIC, s + i + 1, j - i - 1, base + i + 1);

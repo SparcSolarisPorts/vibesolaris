@@ -42,10 +42,8 @@ int vs_tui_suggestions_fuzzy_match(const char *input, const char *candidate)
     }
 
     /* Fuzzy matching */
-    int matched = 0;
     while (*p && *q) {
         if (tolower((unsigned char)*p) == tolower((unsigned char)*q)) {
-            matched++;
             consecutive++;
             /* Bonus for consecutive matches */
             score += 2 + consecutive;
@@ -161,7 +159,7 @@ void vs_tui_suggestions_render(const VSTUISuggestion *results, int count, int wi
 /* Keep in sync with the /help text in src/tui.c.  Order matters only for
  * display; matching is a stable prefix filter over this array. */
 static const char *const tui_slash_commands[] = {
-    "/help","/quit","/effort","/effort default","/effort low","/effort medium","/effort high","/usage","/trace","/trace full","/output compact","/output normal","/output full","/output status",
+    "/help","/quit","/effort","/effort default","/effort low","/effort medium","/effort high","/usage","/trace","/trace full","/copy","/copy print","/expand-paste","/expand-paste last","/expand-paste list","/expand-paste pick","/expand","/mouse","/mouse auto","/mouse on","/mouse off","/mouse status","/output compact","/output normal","/output full","/output status",
     "/provider openai","/provider claude","/provider gemini","/provider glm","/provider glm-coding","/provider kimi","/provider qwen","/provider ernie","/provider deepseek","/provider custom",
     "/protocol openai","/protocol anthropic","/anthropic-auth bearer","/anthropic-auth x-api-key","/model ","/base ","/key ","/proxy status","/proxy on","/proxy off",
     "/oauth status","/oauth login","/oauth logout","/oauth save","/login","/logout","/claude-oauth status","/claude-oauth login","/claude-oauth logout","/subagent ","/subagents",
@@ -204,7 +202,11 @@ static const struct { const char *prefix; const char *desc; } tui_slash_descs[] 
     {"/quit","exit VibeSolaris"},
     {"/effort","set effort level (low..ultracode)"},
     {"/usage","provider token usage for this conversation"},
-    {"/trace","activity trace (add 'full' for the stored trace)"},
+    {"/expand-paste","reprint a recent submitted message/paste in full (last, list, or N)"},
+    {"/expand","alias for /expand-paste"},
+    {"/mouse","mouse click-to-expand mode (auto, on, off, status)"},
+    {"/trace","activity trace (add an event number or 'full')"},
+    {"/copy","copy retained conversation (add 'print' for terminal output)"},
     {"/output","command/trace output verbosity"},
     {"/provider","switch provider"},
     {"/protocol","wire protocol for the current provider"},

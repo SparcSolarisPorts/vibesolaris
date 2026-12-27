@@ -135,6 +135,15 @@ int main(void)
     {
         VSSettingsStore store;
         vs_settings_init(&store, NULL);
+        /* The repository may contain a real project-local settings file.  This
+           case specifically tests the no-files behavior, so point project and
+           local layers at paths that cannot exist. */
+        strncpy(store.project_path, "/tmp/vibesolaris-no-project-settings.json",
+                sizeof(store.project_path) - 1);
+        store.project_path[sizeof(store.project_path) - 1] = 0;
+        strncpy(store.local_path, "/tmp/vibesolaris-no-local-settings.json",
+                sizeof(store.local_path) - 1);
+        store.local_path[sizeof(store.local_path) - 1] = 0;
         int rc = vs_settings_load_all(&store);
         check(rc >= 0, "load_all returns >= 0 with no files");
         check(store.entry_count == 0, "load_all has 0 entries with no files");

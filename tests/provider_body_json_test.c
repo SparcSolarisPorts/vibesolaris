@@ -136,6 +136,18 @@ static int check_openai_native_tools(VSContext *c){
     c->native_tools_enabled=1;c->cache_enabled=1;strcpy(c->cache_key,"body-json-test-key");
     {char *out=vs_chat(c,"hello custom openai");if(out)free(out);}
     if(!bodies_ok_since(mark,"custom OpenAI+native-tools","\"tool_choice\":\"auto\"","\"stream\":true","\"prompt_cache_key\":\"body-json-test-key\""))return 0;
+    {
+        int j;
+        mark=all_body_count;c->effort=VS_EFFORT_HIGH;
+        {char *out=vs_chat(c,"effort check");if(out)free(out);}
+        c->effort=0;
+        if(all_body_count==mark){fprintf(stderr,"effort check issued no HTTP request\n");return 0;}
+        for(j=mark;j<all_body_count;j++){
+            if(!json_doc_valid(all_bodies[j])){fprintf(stderr,"effort OpenAI body invalid JSON: %s\n",all_bodies[j]);return 0;}
+            if(strstr(all_bodies[j],"output_config")){fprintf(stderr,"OpenAI body must never contain Anthropic output_config: %s\n",all_bodies[j]);return 0;}
+        }
+    }
+    if(!bodies_ok_since(mark,"OpenAI filesystem tool scope","Find files recursively for all patterns, even without **","identified relevant project","not home/root or unrelated projects"))return 0;
     return 1;
 }
 
@@ -147,6 +159,7 @@ static int check_anthropic_native_tools(VSContext *c){
     c->native_tools_enabled=1;c->cache_enabled=1;
     {char *out=vs_chat(c,"hello custom anthropic");if(out)free(out);}
     if(!bodies_ok_since(mark,"custom Anthropic+native-tools","\"tools\":[","\"cache_control\":{\"type\":\"ephemeral\"}",NULL))return 0;
+    if(!bodies_ok_since(mark,"Anthropic filesystem tool scope","Find files recursively for all patterns, even without **","identified relevant project","not home/root or unrelated projects"))return 0;
     return 1;
 }
 
@@ -162,6 +175,24 @@ static int check_openai_builtin_cache(VSContext *c){
 }
 
 
+/* The same scope guidance must survive both prompt variants. */
+static int check_filesystem_scope(const char *p){
+    static const char *required[]={
+        "FILESYSTEM SCOPE: Use shallow-first discovery.",
+        "start with list depth=0 (at most 1)",
+        "home directories", "unrelated/private files", "especially on HDDs",
+        "Scope search, grep, glob, graph, MCP equivalents, and shell find/grep -R/rg",
+        "Result/output limits do not reliably constrain filesystem traversal scope.",
+        "Deep recursion is appropriate inside an identified relevant project or information folder",
+        "expand one likely subtree at a time", "explicitly requested and necessary"
+    };
+    size_t i;
+    for(i=0;i<sizeof(required)/sizeof(required[0]);i++){
+        if(!strstr(p,required[i])){fprintf(stderr,"prompt missing scope guidance: %s\n",required[i]);return 0;}
+    }
+    return 1;
+}
+
 static int check_slim_system_prompt(VSContext *c){
     int ok=1;char *p,*q;
     c->provider.kind=VS_PROVIDER_CUSTOM;c->provider.protocol=VS_PROTOCOL_OPENAI;
@@ -176,11 +207,13 @@ static int check_slim_system_prompt(VSContext *c){
     if(!strstr(p,"[[VS_TOOL image task_id=")||!strstr(p,"[[VS_TOOL lsp task_id=")){fprintf(stderr,"slim prompt dropped text-only tool docs\n");ok=0;}
     /* markers and tail sections must survive */
     if(!strstr(p,"COMPUTER USE")||!strstr(p,"WORKFLOW CONSENT")){fprintf(stderr,"slim prompt lost tail sections\n");ok=0;}
+    if(!check_filesystem_scope(p))ok=0;
     free(p);
     c->native_tools_enabled=0;
     q=vs_build_system_prompt(c);
     if(!q){fprintf(stderr,"full system prompt alloc failed\n");return 0;}
     if(!strstr(q,"\n  [[VS_TOOL web_search query=")||!strstr(q,"[[VS_TOOL list path=")){fprintf(stderr,"full prompt missing prose tool list when native tools off\n");ok=0;}
+    if(!check_filesystem_scope(q))ok=0;
     free(q);
     return ok;
 }
@@ -251,6 +284,30 @@ int main(void){
     if(!check_stream_bypass(&c))return 5;
     if(!check_agent_evidence(&c,0))return 6;
     if(!check_agent_evidence(&c,1))return 7;
+    {
+        int mark=all_body_count,j,bad_role=0;
+        c.provider.kind=VS_PROVIDER_CUSTOM;c.provider.protocol=VS_PROTOCOL_OPENAI;
+        strcpy(c.provider.name,"custom");strcpy(c.provider.base_url,"https://gateway.test/v1");
+        strcpy(c.provider.model,"gpt-6.1-sol");strcpy(c.provider.api_key,"test-key");
+        c.native_tools_enabled=1;c.stream_empty_streak=3;
+        c.agent_history_count=3;
+        strcpy(c.agent_history[0].role,"user");
+        c.agent_history[0].content="check repo";
+        strcpy(c.agent_history[1].role,"assistant");
+        c.agent_history[1].content="[[VS_TOOL list path=\".\" limit=\"80\"]]";
+        strcpy(c.agent_history[2].role,"tool");
+        c.agent_history[2].content="[list . limit=80] f ./README.md";
+        {char *out=vs_chat(&c,"continue");if(out)free(out);}
+        c.agent_history_count=0;
+        memset(c.agent_history,0,3*sizeof(c.agent_history[0]));
+        if(all_body_count==mark){fprintf(stderr,"tool-history check issued no request\n");return 8;}
+        for(j=mark;j<all_body_count;j++){
+            if(!json_doc_valid(all_bodies[j])){fprintf(stderr,"tool-history body invalid JSON\n");return 8;}
+            if(strstr(all_bodies[j],"\"role\":\"tool\"")||strstr(all_bodies[j],"function_call_output"))bad_role=1;
+            if(!strstr(all_bodies[j],"[list . limit=80] f ./README.md"))bad_role=1;
+        }
+        if(bad_role){fprintf(stderr,"tool history must be mapped to user role, never bare role:tool or function_call_output\n");return 8;}
+    }
     puts("provider request body JSON test passed");return 0;
 }
 

@@ -15,8 +15,17 @@
 #include <string.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 /* ---- JSON helpers ---- */
+
+static int is_secret_key(const char *key)
+{
+    return key && strncmp(key, "api_key_", 9) == 0;
+}
 
 /* Minimal JSON string parser: extract "key": "value" pairs from a JSON object.
  * Returns number of entries parsed. */
@@ -92,12 +101,17 @@ static int parse_json_object(const char *text, VSSettingsEntry *entries, int max
             size_t vlen = (size_t)(val_end - val_start);
             if (klen >= VS_SETTINGS_KEY_MAX) klen = VS_SETTINGS_KEY_MAX - 1;
             if (vlen >= VS_SETTINGS_VALUE_MAX) vlen = VS_SETTINGS_VALUE_MAX - 1;
-            memcpy(entries[count].key, key_start, klen);
-            entries[count].key[klen] = 0;
-            memcpy(entries[count].value, val_start, vlen);
-            entries[count].value[vlen] = 0;
-            entries[count].layer = layer;
-            count++;
+            /* API keys are never admitted to the plaintext settings store. */
+            if (klen < VS_SETTINGS_KEY_MAX) {
+                memcpy(entries[count].key, key_start, klen);
+                entries[count].key[klen] = 0;
+                if (!is_secret_key(entries[count].key)) {
+                    memcpy(entries[count].value, val_start, vlen);
+                    entries[count].value[vlen] = 0;
+                    entries[count].layer = layer;
+                    count++;
+                }
+            }
         }
 
         /* Skip comma */
@@ -305,7 +319,7 @@ int vs_settings_load_all(VSSettingsStore *store)
 /* Get a setting value, respecting merge priority (local > project > user) */
 const char *vs_settings_get(VSSettingsStore *store, const char *key)
 {
-    if (!store || !key) return NULL;
+    if (!store || !key || is_secret_key(key)) return NULL;
 
     /* Search in reverse order: local (highest priority) first */
     int i;
@@ -320,7 +334,7 @@ const char *vs_settings_get(VSSettingsStore *store, const char *key)
 /* Set a setting value at a specific layer */
 int vs_settings_set(VSSettingsStore *store, const char *key, const char *value, VSSettingsLayer layer)
 {
-    if (!store || !key || !value) return -1;
+    if (!store || !key || !value || is_secret_key(key)) return -1;
 
     /* Check if key exists at this layer and update */
     int i;
@@ -345,91 +359,117 @@ int vs_settings_set(VSSettingsStore *store, const char *key, const char *value, 
     return 0;
 }
 
-/* Save local settings to disk */
-int vs_settings_save_local(VSSettingsStore *store)
+/* Ensure the directory containing path exists without invoking a shell. */
+static int ensure_settings_parent(const char *path)
 {
-    if (!store) return -1;
+    const char *slash;
+    char dir[VS_MAX_PATH];
+    struct stat st;
+    size_t n;
 
-    /* Collect local-layer entries */
-    VSSettingsEntry local_entries[VS_SETTINGS_MAX_KEYS];
-    int local_count = 0;
-    int i;
-    for (i = 0; i < store->entry_count; i++) {
-        if (store->entries[i].layer == VS_SETTINGS_LAYER_LOCAL) {
-            local_entries[local_count++] = store->entries[i];
-        }
-    }
-
-    char *json = build_json_object(local_entries, local_count);
-    if (!json) return -1;
-
-    /* Ensure directory exists */
-    char dir_cmd[VS_MAX_PATH + 64];
-    char *dir = strrchr(store->local_path, '/');
-    if (dir) {
-        char dir_path[VS_MAX_PATH];
-        size_t dir_len = (size_t)(dir - store->local_path);
-        if (dir_len >= sizeof(dir_path)) dir_len = sizeof(dir_path) - 1;
-        memcpy(dir_path, store->local_path, dir_len);
-        dir_path[dir_len] = 0;
-        snprintf(dir_cmd, sizeof(dir_cmd), "mkdir -p '%s'", dir_path);
-        system(dir_cmd);
-    }
-
-    FILE *f = fopen(store->local_path, "w");
-    if (!f) {
-        free(json);
-        return -1;
-    }
-    fprintf(f, "%s\n", json);
-    fclose(f);
-    free(json);
-    return 0;
+    if (!path || !*path) return -1;
+    slash = strrchr(path, '/');
+    if (!slash) return 0;
+    n = (size_t)(slash - path);
+    if (n == 0) n = 1;
+    if (n >= sizeof(dir)) return -1;
+    memcpy(dir, path, n);
+    dir[n] = 0;
+    if (stat(dir, &st) == 0)
+        return S_ISDIR(st.st_mode) ? chmod(dir, 0700) : -1;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    return chmod(dir, 0700);
 }
 
-/* Dump all settings as a human-readable string */
+/* Save local settings to disk, excluding and scrubbing all secret entries. */
+int vs_settings_save_local(VSSettingsStore *store)
+{
+    VSSettingsEntry local_entries[VS_SETTINGS_MAX_KEYS];
+    char *json = NULL;
+    char tmp_path[VS_MAX_PATH];
+    size_t json_len;
+    int kept = 0, local_count = 0, i, fd = -1, rc = -1;
+    FILE *f = NULL;
+
+    if (!store || !store->local_path[0]) return -1;
+
+    /* Remove legacy secret entries already present in memory before serializing. */
+    for (i = 0; i < store->entry_count; i++) {
+        if (is_secret_key(store->entries[i].key)) {
+            memset(&store->entries[i], 0, sizeof(store->entries[i]));
+        } else {
+            if (kept != i) store->entries[kept] = store->entries[i];
+            kept++;
+        }
+    }
+    store->entry_count = kept;
+
+    for (i = 0; i < store->entry_count; i++) {
+        if (store->entries[i].layer == VS_SETTINGS_LAYER_LOCAL && local_count < VS_SETTINGS_MAX_KEYS)
+            local_entries[local_count++] = store->entries[i];
+    }
+    json = build_json_object(local_entries, local_count);
+    if (!json) return -1;
+    json_len = strlen(json);
+    if (ensure_settings_parent(store->local_path) != 0) goto done;
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", store->local_path, (long)getpid()) >= (int)sizeof(tmp_path))
+        goto done;
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) goto done;
+    (void)fchmod(fd, 0600);
+    f = fdopen(fd, "w");
+    if (!f) goto done;
+    fd = -1;
+    if (fwrite(json, 1, json_len, f) != json_len || fputc('\n', f) == EOF || fflush(f) != 0 || fsync(fileno(f)) != 0)
+        goto done;
+    if (fclose(f) != 0) { f = NULL; goto done; }
+    f = NULL;
+    if (rename(tmp_path, store->local_path) != 0) goto done;
+    rc = 0;
+done:
+    if (f) fclose(f);
+    if (fd >= 0) close(fd);
+    if (rc != 0) unlink(tmp_path);
+    if (json) { memset(json, 0, json_len); free(json); }
+    return rc;
+}
+
+/* Dump settings without secrets or filesystem paths. */
 char *vs_settings_dump(VSSettingsStore *store)
 {
-    if (!store) return NULL;
+    size_t cap = 4096, len = 0;
+    char *buf;
+    const char *layer_names[] = {"user", "project", "local"};
+    int i;
 
-    size_t cap = 4096;
-    size_t len = 0;
-    char *buf = (char*)malloc(cap);
+    if (!store) return NULL;
+    buf = (char*)malloc(cap);
     if (!buf) return NULL;
     buf[0] = 0;
-
-    const char *layer_names[] = {"user", "project", "local"};
-
-    int i;
     for (i = 0; i < store->entry_count; i++) {
-        const char *ln = (store->entries[i].layer >= 0 && store->entries[i].layer < 3) ?
-                         layer_names[store->entries[i].layer] : "unknown";
-        size_t need = strlen(buf) + strlen(store->entries[i].key) + strlen(store->entries[i].value)
-                      + strlen(ln) + 32;
+        const char *ln;
+        size_t need;
+        if (is_secret_key(store->entries[i].key)) continue;
+        ln = (store->entries[i].layer >= 0 && store->entries[i].layer < 3) ?
+             layer_names[store->entries[i].layer] : "unknown";
+        need = strlen(store->entries[i].key) + strlen(store->entries[i].value) + strlen(ln) + 32;
         if (len + need + 1 > cap) {
             size_t nc = cap * 2;
+            char *nb;
             while (len + need + 1 > nc) nc *= 2;
-            char *nb = (char*)realloc(buf, nc);
+            nb = (char*)realloc(buf, nc);
             if (!nb) { free(buf); return NULL; }
             buf = nb;
             cap = nc;
         }
-        len += snprintf(buf + len, cap - len, "%-20s = %-40s [%s]\n",
-                        store->entries[i].key, store->entries[i].value, ln);
+        len += (size_t)snprintf(buf + len, cap - len, "%-20s = %-40s [%s]\n",
+                                store->entries[i].key, store->entries[i].value, ln);
     }
-
-    if (len == 0) {
-        len += snprintf(buf + len, cap - len, "(no settings)\n");
-    }
-
-    /* Add layer status */
-    len += snprintf(buf + len, cap - len, "\nLayers:\n");
-    len += snprintf(buf + len, cap - len, "  User:    %s %s\n", store->user_path,
-                    store->user_loaded ? "(loaded)" : "(not found)");
-    len += snprintf(buf + len, cap - len, "  Project: %s %s\n", store->project_path,
-                    store->project_loaded ? "(loaded)" : "(not found)");
-    len += snprintf(buf + len, cap - len, "  Local:   %s %s\n", store->local_path,
-                    store->local_loaded ? "(loaded)" : "(not found)");
-
+    if (len == 0) len += (size_t)snprintf(buf + len, cap - len, "(no settings)\n");
+    (void)snprintf(buf + len, cap - len, "\nLayers: user=%s project=%s local=%s\n",
+                   store->user_loaded ? "loaded" : "not-found",
+                   store->project_loaded ? "loaded" : "not-found",
+                   store->local_loaded ? "loaded" : "not-found");
     return buf;
 }

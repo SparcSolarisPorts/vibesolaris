@@ -19,6 +19,8 @@ static int recover_with_text=1;          /* 0 => gateway ignores disabled-thinki
 static char last_trace_tag[64],last_trace_msg[512];
 static int saw_shape_retry=0;
 static int stream_result=0;              /* 0 => deliver, nonzero => fail before (<0) or after (>0) delivery */
+static long stream_http_status=200,plain_http_status=200;
+static const char *stream_raw_http_body=NULL;
 static const char *feed_sse=NULL;
 static size_t feed_len=0,feed_slice=0;   /* 0 => deliver the whole document at once */
 
@@ -26,7 +28,7 @@ static char *dupstr_test(const char *x){char *p=malloc(strlen(x)+1);if(p)strcpy(
 
 /* ---------------- stubs for provider.c collaborators ---------------- */
 char *vs_http_post_ctx(VSContext *c,const char *u,const char *h[],int n,const char *b,long *s){
-    int i;(void)c;plain_calls++;*s=200;
+    int i;(void)c;plain_calls++;*s=plain_http_status;
     snprintf(last_url,sizeof(last_url),"%s",u);
     snprintf(last_body,sizeof(last_body),"%s",b?b:"");
     last_headers[0]=0;
@@ -38,12 +40,16 @@ char *vs_http_post_ctx(VSContext *c,const char *u,const char *h[],int n,const ch
 }
 int vs_http_post_stream_ctx(VSContext *ctx,const char *url,const char *headers[],int nheaders,const char *body,long *status,VSHTTPChunkCallback callback,void *userdata){
     size_t delivered=0;int i;(void)ctx;
-    stream_calls++;*status=200;
+    stream_calls++;*status=stream_http_status;
     snprintf(last_url,sizeof(last_url),"%s",url);
     snprintf(last_body,sizeof(last_body),"%s",body?body:"");
     last_headers[0]=0;
     for(i=0;i<nheaders;i++){strcat(last_headers,headers[i]);strcat(last_headers,"\n");}
     if(stream_result<0)return -1;
+    if(stream_raw_http_body){
+        if(callback)callback(userdata,stream_raw_http_body,strlen(stream_raw_http_body));
+        return stream_result>0?-1:0;
+    }
     if(!feed_sse||!callback)return 0;
     while(delivered<feed_len){
         size_t n=feed_slice?feed_slice:(feed_len-delivered);
@@ -93,7 +99,7 @@ static void setup(VSProviderKind kind,VSProtocolKind protocol,const char *base){
     snprintf(ctx.provider.base_url,sizeof(ctx.provider.base_url),"%s",base);
     snprintf(ctx.provider.model,sizeof(ctx.provider.model),"claude-sonnet-5");
     snprintf(ctx.provider.api_key,sizeof(ctx.provider.api_key),"sk-test-key");
-    stream_calls=plain_calls=0;stream_result=0;feed_slice=0;feed_sse=NULL;feed_len=0;recover_with_text=1;saw_shape_retry=0;
+    stream_calls=plain_calls=0;stream_result=0;stream_http_status=200;plain_http_status=200;stream_raw_http_body=NULL;feed_slice=0;feed_sse=NULL;feed_len=0;recover_with_text=1;saw_shape_retry=0;
     snprintf(plain_response,sizeof(plain_response),"%s","{\"content\":[{\"type\":\"text\",\"text\":\"plain\"}]}");
     emitted_len=0;emitted[0]=0;
     ctx.stream_callback=collect_stream;ctx.stream_callback_data=NULL;
@@ -486,6 +492,40 @@ int main(void){
     else printf("ok: MiniMax raw XML tool calls convert to VS_TOOL directives\n");
     free(out);
 
+    /* task_id supplied AFTER a cmd containing "]]" must still be seen by
+       range_has_attr (which otherwise stops at the inner ]] and stamps a
+       duplicate current_task_id, tripping the duplicate-attribute gate). */
+    setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+    ctx.workflow.current_task_id=5;
+    feed("data: {\"choices\":[{\"delta\":{\"content\":\"<minimax:tool_call>\\n<invoke name=\\\"run\\\">\\n<parameter name=\\\"cmd\\\">cat <<'EOF'\\n]]\\nEOF</parameter>\\n<parameter name=\\\"task_id\\\">2</parameter>\\n</invoke>\\n</minimax:tool_call>\"}}]}\n\ndata: [DONE]\n\n");feed_slice=1;
+    out=vs_chat(&ctx,"hi");
+    if(!out||!strstr(out,"task_id=\"2\"")){fprintf(stderr,"FAIL: MiniMax explicit task_id after ]] in cmd lost: [%s]\n",out?out:"(null)");fails++;}
+    else if(strstr(out,"task_id=\"5\"")){fprintf(stderr,"FAIL: range_has_attr missed task_id after ]] and injected duplicate task_id=5: [%s]\n",out);fails++;}
+    else if(strstr(out+1,"[[VS_TOOL ")){fprintf(stderr,"FAIL: heredoc cmd split into extra directives: [%s]\n",out);fails++;}
+    else printf("ok: MiniMax task_id after ]] inside cmd is not duplicated\n");
+    free(out);
+
+    /* Closing tag length regression: advancing by strlen("</minimax:tool_call>")+1
+       used to eat the first character after the block, or step one byte past the
+       NUL terminator when the block ended the message. */
+    setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+    ctx.workflow.current_task_id=0;
+    feed("data: {\"choices\":[{\"delta\":{\"content\":\"<minimax:tool_call><invoke name=\\\"list\\\"><parameter name=\\\"path\\\">.</parameter></invoke></minimax:tool_call>Next\"}}]}\n\ndata: [DONE]\n\n");feed_slice=1;
+    out=vs_chat(&ctx,"hi");
+    if(!out||!strstr(out,"[[VS_TOOL list path=\".\"]]")){fprintf(stderr,"FAIL: adjacent MiniMax XML block not converted: [%s]\n",out?out:"(null)");fails++;}
+    else if(!strstr(out,"Next\n")&&!strstr(out,"Next")){fprintf(stderr,"FAIL: trailing text after MiniMax XML lost/corrupted: [%s]\n",out);fails++;}
+    else if(strstr(out,"ext\n")==out+strlen(out)-4){fprintf(stderr,"FAIL: first char of trailing text eaten: [%s]\n",out);fails++;}
+    else printf("ok: MiniMax XML closing tag length preserves adjacent trailing text\n");
+    free(out);
+
+    setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+    feed("data: {\"choices\":[{\"delta\":{\"content\":\"<minimax:tool_call><invoke name=\\\"list\\\"><parameter name=\\\"path\\\">a</parameter></invoke></minimax:tool_call><minimax:tool_call><invoke name=\\\"list\\\"><parameter name=\\\"path\\\">b</parameter></invoke></minimax:tool_call>Tail\"}}]}\n\ndata: [DONE]\n\n");feed_slice=7;
+    out=vs_chat(&ctx,"hi");
+    if(!out||!strstr(out,"path=\"a\"")||!strstr(out,"path=\"b\"")){fprintf(stderr,"FAIL: consecutive MiniMax XML blocks missing: [%s]\n",out?out:"(null)");fails++;}
+    else if(!strstr(out,"Tail")){fprintf(stderr,"FAIL: trailing Tail after consecutive MiniMax blocks lost: [%s]\n",out);fails++;}
+    else printf("ok: consecutive MiniMax XML blocks convert and keep tail intact\n");
+    free(out);
+
     /* A thinking-only non-streaming response (content array with no text
        blocks) must never surface a mangled fragment like "type" grabbed
        from [{"type":"thinking"}]; the disabled-thinking retry recovers it. */
@@ -563,6 +603,103 @@ int main(void){
             if(!ok){fprintf(stderr,"FAIL: 400 single-byte-sliced deltas did not reassemble exactly (got %lu bytes)\n",(unsigned long)(out?strlen(out):0));fails++;}
             else printf("ok: 400 deltas reassemble exactly when sliced one byte at a time\n");
         }
+        free(out);
+    }
+
+    /* Streaming OpenAI native delta.tool_calls must be accumulated and converted
+       directly, NOT dropped and re-requested non-streamed (live gpt-6.1-sol failure:
+       [stream-empty] -> non-streaming fallback -> double requests every tool round). */
+    {
+        static const char *sse_tc=
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"list\",\"arguments\":\"\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\": \\\".\\\"\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\", \\\"depth\\\": 0}\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{\\\"cmd\\\":\\\"echo a]]b && printf 'x'\\\"}\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const size_t slices[]={1,2,7,64,0};
+        size_t i;int ok=1;
+        for(i=0;i<sizeof(slices)/sizeof(slices[0]);i++){
+            char *out;
+            setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+            ctx.workflow.current_task_id=3;
+            feed(sse_tc);feed_slice=slices[i];
+            out=vs_chat(&ctx,"hi");
+            if(!out||!strstr(out,"[[VS_TOOL list path=\".\" depth=\"0\"]]")||!strstr(out,"[[VS_TOOL run cmd=\"echo a]]b && printf 'x'\" task_id=\"3\"]]")){
+                fprintf(stderr,"FAIL: streaming tool_calls not converted (slice=%lu): [%s]\n",slices[i],out?out:"(null)");ok=0;
+            }else if(stream_calls!=1||plain_calls!=0){
+                fprintf(stderr,"FAIL: streaming tool_calls triggered duplicate plain call (slice=%lu, stream=%d plain=%d)\n",slices[i],stream_calls,plain_calls);ok=0;
+            }else if(ctx.stream_empty_streak!=0){
+                fprintf(stderr,"FAIL: streaming tool_calls incremented stream_empty_streak\n");ok=0;
+            }else if(strstr(out,"\"arguments\"")||strstr(out,"call_1")){
+                fprintf(stderr,"FAIL: raw tool_call JSON leaked into answer: [%s]\n",out);ok=0;
+            }
+            free(out);
+        }
+        if(ok)printf("ok: OpenAI streaming delta.tool_calls reassemble across chunk splits without duplicate plain call\n");else fails++;
+    }
+
+    /* Text streamed before tool calls: both text and directives appear. */
+    {
+        char *out;
+        setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+        feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking files now. \"}}]}\n\n"
+             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.c\\\"}\"}}]}}]}\n\n"
+             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+             "data: [DONE]\n\n");feed_slice=3;
+        out=vs_chat(&ctx,"hi");
+        if(!out||strcmp(out,"Checking files now. [[VS_TOOL read path=\"a.c\"]]\n")){fprintf(stderr,"FAIL: text + streaming tool_calls mix wrong: [%s]\n",out?out:"(null)");fails++;}
+        else if(plain_calls!=0){fprintf(stderr,"FAIL: text + streaming tool_calls fell back to plain call\n");fails++;}
+        else printf("ok: streamed text and streaming tool_calls both preserved\n");
+        free(out);
+    }
+
+    /* Interrupted/truncated tool-call stream must NEVER execute partial tool args. */
+    {
+        char *out;
+        setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+        feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"run\",\"arguments\":\"{\\\"cmd\\\":\\\"rm -rf\"}}]}}]}\n\n");feed_slice=1;
+        snprintf(plain_response,sizeof(plain_response),"%s","{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"plain\"},\"finish_reason\":\"stop\"}]}");
+        stream_result=1; /* transport drops after partial tool call arguments */
+        out=vs_chat(&ctx,"hi");
+        /* Falls back to plain call (no text emitted yet), never executing partial args */
+        if(!out||!strstr(out,"plain")||strstr(out,"rm -rf")){fprintf(stderr,"FAIL: partial tool call stream mishandled: [%s]\n",out?out:"(null)");fails++;}
+        else if(plain_calls!=1){fprintf(stderr,"FAIL: expected exactly 1 non-streaming fallback after partial tool stream, got %d\n",plain_calls);fails++;}
+        else printf("ok: truncated tool-call stream never dispatches partial tool arguments\n");
+        free(out);
+    }
+
+    /* Streaming HTTP 400 with NO partial text must try non-streaming once (live
+       round-2 gpt-6.1-sol failure refused and killed the turn). */
+    {
+        char *out;
+        setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+        stream_http_status=400;
+        stream_raw_http_body="{\"error\":{\"message\":\"streaming unsupported for this payload\",\"type\":\"invalid_request_error\"}}";
+        snprintf(plain_response,sizeof(plain_response),"%s","{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list\",\"arguments\":\"{\\\"path\\\":\\\".\\\",\\\"depth\\\":\\\"0\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}");
+        out=vs_chat(&ctx,"hi");
+        if(!out||!strstr(out,"[[VS_TOOL list")||!strstr(out,"path=\".\"")){fprintf(stderr,"FAIL: HTTP 400 streaming fallback did not return non-streaming result: [%s]\n",out?out:"(null)");fails++;}
+        else if(stream_calls!=1||plain_calls!=1){fprintf(stderr,"FAIL: expected 1 stream + 1 plain call on streaming 400, got stream=%d plain=%d\n",stream_calls,plain_calls);fails++;}
+        else printf("ok: streaming HTTP 400 falls back to non-streaming and executes its tool call\n");
+        free(out);
+    }
+
+    /* When BOTH streaming and non-streaming fail with 4xx, surface the gateway's
+       actual error message instead of the generic refusal text. */
+    {
+        char *out;
+        setup(VS_PROVIDER_CUSTOM,VS_PROTOCOL_OPENAI,"https://gateway.example.test/v1");
+        stream_http_status=400;
+        stream_raw_http_body="{\"error\":{\"message\":\"bad streaming request\"}}";
+        plain_http_status=400;
+        snprintf(plain_response,sizeof(plain_response),"%s","{\"error\":{\"message\":\"gateway real reason: invalid messages payload\"}}");
+        out=vs_chat(&ctx,"hi");
+        if(!out||!strstr(out,"OpenAI-compatible API error:")||!strstr(out,"gateway real reason: invalid messages payload")){
+            fprintf(stderr,"FAIL: real gateway 400 error not surfaced: [%s]\n",out?out:"(null)");fails++;
+        }else if(strstr(out,"not retried non-streamed")){
+            fprintf(stderr,"FAIL: old refusal text still returned: [%s]\n",out);fails++;
+        }else printf("ok: both 400 responses surface the gateway's real error message\n");
         free(out);
     }
 

@@ -55,11 +55,21 @@ void vs_init(VSContext *ctx) {
     vs_slash_init(&ctx->slashes, NULL);
     vs_hooks_init(&ctx->hooks, NULL);
     if (!getcwd(ctx->cwd,sizeof(ctx->cwd))) strcpy(ctx->cwd,".");
+
+    /* Set defaults before loading settings */
     vs_detect_platform(ctx);
     vs_set_provider(ctx,"openai");
     ctx->cache_enabled=1;
     ctx->native_tools_enabled=1;
     vs_oauth_defaults(ctx);
+
+    /* Initialize and load settings store - will override defaults if settings exist */
+    vs_settings_init(&ctx->settings, ctx->cwd);
+    vs_settings_load_all(&ctx->settings);
+    /* Apply legacy/project settings before the shared frontend configuration.
+     * Saved GUI and TUI connection choices must have the same precedence. */
+    (void)vs_load_config(ctx, NULL);
+
     {
         char global_err[256];
         global_err[0]=0;
@@ -118,6 +128,17 @@ void vs_init(VSContext *ctx) {
     vs_rewind_init(&ctx->rewind);
     /* Initialize Loop (Phase 8) */
     vs_loop_init(ctx);
+    /* Initialize Cost Tracking (Stage 1) */
+    vs_cost_init(ctx);
+    /* Load cost data from previous session */
+    {
+        char cost_path[VS_MAX_PATH];
+        const char *home = getenv("HOME");
+        if (home) {
+            snprintf(cost_path, sizeof(cost_path), "%s/.vibesolaris/cost.dat", home);
+            vs_load_cost_data(ctx, cost_path);
+        }
+    }
     /* Initialize Workflow Engine (Phase 8) */
     vs_workflow_engine_init(&ctx->workflow_engine);
     /* Initialize Cross-Session Messaging (Phase 8) */
@@ -338,7 +359,7 @@ void vs_history_clear(VSContext *ctx) {
     vs_usage_clear(ctx);
 }
 
-void vs_shutdown(VSContext *ctx) { int i;if(!ctx)return;(void)vs_persist_settings(ctx);vs_mcp_shutdown(ctx);vs_trace_clear(ctx);vs_history_clear(ctx);vs_cache_clear(ctx);vs_computer_use_shutdown();vs_lsp_shutdown_all(ctx->lsp_servers,&ctx->lsp_server_count);vs_subagent_cache_clear(ctx);
+void vs_shutdown(VSContext *ctx) { int i;if(!ctx)return;vs_steering_clear(ctx);(void)vs_persist_settings(ctx);vs_mcp_shutdown(ctx);vs_trace_clear(ctx);vs_history_clear(ctx);vs_cache_clear(ctx);vs_computer_use_shutdown();vs_lsp_shutdown_all(ctx->lsp_servers,&ctx->lsp_server_count);vs_subagent_cache_clear(ctx);
     /* Lifecycle fixes: these were previously never called, leaking the
        background loop thread, the cross-session store, live monitors, and
        every loaded skill on each shutdown. */

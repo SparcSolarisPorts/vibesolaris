@@ -232,6 +232,18 @@ int main(void) {
 
     vs_tool_executor_clear(&exec);
 
+    /* --- heredoc / script values containing "]]" must not split a job --- */
+    printf("  heredoc delimiters inside jobs:\n");
+    vs_tool_executor_init(&exec);
+    count = vs_tool_executor_parse_jobs(&exec,
+        "[[VS_TOOL run task_id=\"1\" cmd=\"python3 - <<'PY'\ngrid=[[1,2],[3,4]]\nprint(grid)\nPY\n]]\nEOF\"]]\n"
+        "[[VS_TOOL read task_id=\"2\" path=\"/tmp/after-heredoc\"]]");
+    check(count == 2, "heredoc with ]] yields exactly 2 jobs");
+    check(strstr(exec.jobs[0].directive, "[[1,2],[3,4]]") != NULL && strstr(exec.jobs[0].directive, "EOF") != NULL, "job 0 not truncated at heredoc ]] line");
+    check(strstr(exec.jobs[0].directive, "/tmp/after-heredoc") == NULL, "job 0 does not swallow following directive");
+    check(strstr(exec.jobs[1].directive, "/tmp/after-heredoc") != NULL, "job 1 is the directive after the heredoc");
+    vs_tool_executor_clear(&exec);
+
     printf("\nResult: %d/%d tests passed\n", passed, tests);
     return (passed == tests) ? 0 : 1;
 }

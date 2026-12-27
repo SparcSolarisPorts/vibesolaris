@@ -137,6 +137,8 @@ static void isolate_child(VSContext *child)
     child->trace_callback_data=child;
     child->stream_callback=NULL;
     child->stream_callback_data=NULL;
+    /* Child must never own or pop the parent's queued steering messages. */
+    child->steer_head=NULL;child->steer_tail=NULL;child->steer_count=0;
 }
 
 char *vs_subagent_request_prompt(const char *task)

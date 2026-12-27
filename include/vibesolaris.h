@@ -31,8 +31,11 @@
 #define VS_LONG_TASK_CHECKPOINT 8
 #define VS_AGENT_COMPACT_ROUNDS 8
 #define VS_MAX_AGENT_HISTORY 16
-#define VS_AGENT_HISTORY_BUDGET (96U*1024U)
+#define VS_AGENT_HISTORY_BUDGET_DEFAULT (256U*1024U)
+/* Runtime working-history budget derived from the selected model context. */
+#define VS_AGENT_HISTORY_BUDGET VS_AGENT_HISTORY_BUDGET_DEFAULT
 #define VS_AGENT_HISTORY_MESSAGE_MAX (24U*1024U)
+#define VS_AGENT_HISTORY_OLDER_RESULT_MAX (12U*1024U)
 #define VS_AGENT_CHECKPOINT_MAX (24U*1024U)
 #define VS_AGENT_READ_RESULT_MAX (128U*1024U)
 #define VS_AGENT_COMMAND_RESULT_MAX (96U*1024U)
@@ -1083,6 +1086,14 @@ typedef struct {
     /* Set when the checkpoint was (re)built during this turn; continuation
        prompts resend the full state only while this is set, so a multi-round
        turn does not pay the full checkpoint cost on every round. */
+    int checkpoint_fresh;
+    /* Mid-turn user steering queue: opaque FIFO node pointers for user
+       messages typed while the agent is thinking or running tools.  Kept as
+       plain pointers (and counts) so memset/calloc contexts start empty and
+       child subagent contexts can detach them without owning the memory. */
+    void *steer_head;
+    void *steer_tail;
+    int steer_count;
     int provider_context_overflow; /* transient structured provider rejection */
     int provider_stream_interrupted; /* transient: do not retry or dispatch partial replies */
 
@@ -1211,6 +1222,40 @@ typedef struct {
     char question[VS_NEED_USER_TEXT_MAX];
     int question_option_count;
     char question_options[VS_NEED_USER_MAX_OPTIONS][VS_NEED_USER_OPTION_MAX];
+
+    /* Stage 1: Cost tracking */
+    long total_input_tokens;
+    long total_output_tokens;
+    long total_cache_write_tokens;
+    long total_cache_read_tokens;
+    float total_cost_usd;
+    int request_count;
+
+    /* Cost budget alerts */
+    float cost_budget_daily;
+    float cost_budget_session;
+    int cost_budget_exceeded;
+    int cost_budget_warning_shown;
+
+    /* Token budget configuration (matching Codex) */
+    struct {
+        int enabled;
+        long custom_capacity;
+        long monitor_threshold;
+        long compact_threshold;
+        long checkpoint_threshold;
+        long wrap_threshold;
+        int use_history_notes;
+    } token_budget_config;
+
+    /* Stage 1: Loop command */
+    char *loop_prompt;
+    int loop_interval_seconds;
+    int loop_state;              /* 0=stopped, 1=running, 2=paused */
+    long loop_start_time;
+    int loop_iteration_count;
+    long loop_last_execution;
+    int loop_max_iterations;
 } VSContext;
 
 void vs_workflow_init(VSWorkflow *workflow);
@@ -1288,6 +1333,13 @@ char *vs_agent_turn(VSContext *ctx, const char *user_text);
 /* Classify a provider-failure message into VS_PROVIDER_ERR_* for the retry
    backoff tier and the final failure report.  Exported for unit tests. */
 int  vs_provider_error_class(const char *answer);
+/* Quote-aware directive parser helpers (exposed for unit tests). */
+char *vs_directive_attr(const char *d, const char *name);
+void vs_directive_unescape(char *s);
+const char *vs_directive_close_pos(const char *d);
+char *vs_next_directive_copy(const char **cursor, int *is_mcp);
+int vs_directive_count(const char *s);
+int vs_preflight_batch_ex(VSContext *ctx, const char *answer, int *count_out, char *why, size_t why_cap);
 char *vs_subagent_run(VSContext *parent, const char *task);
 char *vs_subagent_request_prompt(const char *task);
 int   vs_trace_phase(const char *kind, const char *detail, char *out, size_t cap);
@@ -1300,6 +1352,8 @@ int  vs_graph_build(VSContext *ctx, const char *root, VSGraphMode mode, VSGraph 
 char *vs_graph_summary(const VSGraph *graph, int max_lines);
 int  vs_graph_export_dot(const VSGraph *graph, const char *path);
 char *vs_http_post_ctx(VSContext *ctx, const char *url, const char *headers[], int nheaders, const char *body, long *status);
+/* Single-attempt POST, capped while receiving; timeout is in seconds. */
+char *vs_http_post_bounded_ctx(VSContext *ctx, const char *url, const char *headers[], int nheaders, const char *body, long *status, size_t max_bytes, long timeout);
 int vs_http_post_stream_ctx(VSContext *ctx, const char *url, const char *headers[], int nheaders, const char *body, long *status, VSHTTPChunkCallback callback, void *userdata);
 char *vs_http_post_capture_ctx(VSContext *ctx, const char *url, const char *headers[], int nheaders, const char *body, long *status, char *session_id, size_t session_cap);
 char *vs_json_escape(const char *s);
@@ -1322,6 +1376,17 @@ void vs_set_stream_callback(VSContext *ctx, VSHTTPChunkCallback callback, void *
 void vs_cancel_request(VSContext *ctx);
 void vs_cancel_clear(VSContext *ctx);
 int  vs_cancel_requested(const VSContext *ctx);
+/* Mid-turn steering: enqueue a user message while a turn is running (from the
+   TUI/GUI main thread) and deliver it to the model right after the current
+   action/round finishes.  Safe to call concurrently from another thread.
+   Returns 0 on success, -1 on invalid/empty input, -2 when the queue is full,
+   -3 on allocation failure. */
+#define VS_MAX_STEERING_QUEUE 32
+#define VS_STEERING_TEXT_MAX 8192
+int   vs_agent_enqueue_user_input(VSContext *c, const char *text);
+int   vs_agent_steering_count(const VSContext *c);
+char *vs_agent_pop_steering(VSContext *c);
+void  vs_steering_clear(VSContext *c);
 void vs_usage_clear(VSContext *ctx);
 int  vs_mcp_add_stdio(VSContext *ctx, const char *name, const char *command);
 int  vs_mcp_add_http(VSContext *ctx, const char *name, const char *url, const char *bearer);
@@ -1887,5 +1952,140 @@ char *vs_git_branch_list(const char *path, int max_lines);
 char *vs_git_diff_staged(const char *path, int max_lines);
 char *vs_git_commit_generate_message(const char *path);
 char *vs_git_pr_description(const char *path, const char *branch, int max_lines);
+
+/* ---- Stage 1: Rewind command ---- */
+int vs_rewind(VSContext *c, int n_turns);
+char *vs_get_checkpoint_path_for_turn(VSContext *c, int turn_number);
+int vs_restore_from_checkpoint(VSContext *c, const char *checkpoint_path);
+int vs_remove_last_messages(VSContext *c, int n_messages);
+
+/* ---- Stage 1: Cost estimation ---- */
+void vs_cost_init(VSContext *c);
+void vs_cost_update(VSContext *c, long input_tokens, long output_tokens, long cache_write, long cache_read);
+float vs_calculate_request_cost(const char *model_name, long input_tokens, long output_tokens, long cache_write, long cache_read);
+float vs_get_session_cost(VSContext *c);
+char *vs_generate_cost_report(VSContext *c);
+int vs_save_cost_data(VSContext *c, const char *path);
+int vs_load_cost_data(VSContext *c, const char *path);
+
+/* ---- Stage 1: Loop command ---- */
+void vs_loop_init(VSContext *c);
+void vs_loop_shutdown(VSContext *c);
+int vs_loop_start(VSContext *c, const char *prompt, int interval_seconds, int max_iterations);
+int vs_loop_stop(VSContext *c);
+int vs_loop_pause(VSContext *c);
+int vs_loop_resume(VSContext *c);
+char *vs_loop_status(VSContext *c);
+int vs_loop_needs_execution(VSContext *c);
+int vs_loop_execute_iteration(VSContext *c);
+void vs_loop_cleanup(VSContext *c);
+
+/* ---- Stage 1: Diff command ---- */
+char *vs_diff_since_checkpoint(VSContext *c, const char *checkpoint_id);
+char *vs_diff_working_tree(VSContext *c);
+char *vs_diff_file(const char *path, const char *checkpoint_id);
+char *vs_diff_summary(VSContext *c);
+
+/* ---- Security Review: vulnerability scanning ---- */
+char *vs_security_review(const char *path, const char *scope);
+
+/* ---- Workflow System: JSON-based multi-step workflows ---- */
+char *vs_workflow_run(VSContext *ctx, const char *json_path);
+char *vs_workflow_validate(const char *json_path);
+
+/* ---- Cost Budget Alerts ---- */
+int vs_cost_set_budget(VSContext *c, float daily_limit, float session_limit);
+void vs_cost_check_budget(VSContext *c);
+char *vs_cost_budget_status(VSContext *c);
+
+/* ---- Schedule Command: persistent scheduled tasks ---- */
+int vs_schedule_add(const char *name, const char *prompt, const char *schedule);
+int vs_schedule_remove(int id);
+int vs_schedule_toggle(int id, int enabled);
+char *vs_schedule_list(void);
+int vs_schedule_check(VSContext *ctx);
+int vs_schedule_save(void);
+int vs_schedule_load(void);
+char *vs_schedule_status(void);
+
+/* ---- Token Budget System: Configurable, feature-based (matching Codex) ---- */
+void vs_token_budget_init(VSContext *ctx);
+int vs_token_budget_set_enabled(VSContext *ctx, int enabled);
+int vs_token_budget_set_capacity(VSContext *ctx, long capacity);
+int vs_token_budget_set_thresholds(VSContext *ctx, int monitor_pct, int compact_pct,
+                                   int checkpoint_pct, int wrap_pct);
+long vs_token_budget_capacity(VSContext *ctx);
+long vs_token_budget_usage(VSContext *ctx);
+long vs_token_budget_remaining(VSContext *ctx);
+int vs_token_budget_enabled(VSContext *ctx);
+int vs_token_budget_should_monitor(VSContext *ctx);
+int vs_token_budget_should_compact(VSContext *ctx);
+int vs_token_budget_should_checkpoint(VSContext *ctx);
+int vs_token_budget_should_wrap(VSContext *ctx);
+int vs_token_budget_save_config(VSContext *ctx, const char *path);
+int vs_token_budget_load_config(VSContext *ctx, const char *path);
+char *vs_token_budget_status(VSContext *ctx);
+
+/* ---- Context Compaction: Matching Codex implementation patterns ---- */
+typedef enum {
+    VS_COMPACT_TRIGGER_AUTO,
+    VS_COMPACT_TRIGGER_MANUAL
+} VSCompactTrigger;
+
+typedef enum {
+    VS_COMPACT_REASON_TOKEN_LIMIT,
+    VS_COMPACT_REASON_USER_REQUESTED,
+    VS_COMPACT_REASON_MEMORY_PRESSURE,
+    VS_COMPACT_REASON_TURN_LIMIT
+} VSCompactReason;
+
+typedef enum {
+    VS_COMPACT_PHASE_STANDALONE,
+    VS_COMPACT_PHASE_INLINE
+} VSCompactPhase;
+
+typedef struct {
+    VSCompactTrigger trigger;
+    VSCompactReason reason;
+    VSCompactPhase phase;
+    long tokens_before;
+    long tokens_after;
+    int history_items_before;
+    int history_items_after;
+    long duration_ms;
+    char summary[2048];
+    int success;
+    char error[512];
+} VSCompactionResult;
+
+typedef int (*VSPreCompactHook)(VSContext *ctx, void *data);
+typedef int (*VSPostCompactHook)(VSContext *ctx, VSCompactionResult *result, void *data);
+
+int vs_compact_register_pre_hook(VSPreCompactHook hook, void *data);
+int vs_compact_register_post_hook(VSPostCompactHook hook, void *data);
+VSCompactionResult *vs_compact_history(VSContext *ctx, VSCompactTrigger trigger,
+                                       VSCompactReason reason, VSCompactPhase phase);
+int vs_compact_auto_inline(VSContext *ctx);
+int vs_compact_manual(VSContext *ctx);
+char *vs_compact_status_report(VSCompactionResult *result);
+
+/* ---- Retry System: Matching Codex (simple, fixed delays) ---- */
+typedef enum {
+    VS_ERROR_RETRYABLE,
+    VS_ERROR_PERMANENT
+} VSErrorType;
+
+VSErrorType vs_classify_error(const char *error_msg);
+int vs_retry_operation(VSContext *ctx,
+                       int (*operation)(VSContext*, void*),
+                       void *data,
+                       long retry_after_ms);
+int vs_retry_http_request(VSContext *ctx,
+                          int (*request_fn)(VSContext*, void*),
+                          void *data);
+int vs_error_is_retryable(const char *error_msg);
+int vs_retry_with_defaults(VSContext *ctx,
+                           int (*operation)(VSContext*, void*),
+                           void *data);
 
 #endif

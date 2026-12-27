@@ -134,6 +134,39 @@ int main(void) {
     check(content != NULL && strcmp(content, "ALPHA beta GAMMA") == 0, "mixed edits correct");
     free(content);
 
+    /* A malformed later pair must be rejected before any earlier pair is applied. */
+    printf("  batch validation:\n");
+    write_file(TEST_FILE, "alpha beta");
+    searches[0] = "alpha";
+    replaces[0] = "ALPHA";
+    searches[1] = NULL;
+    replaces[1] = "BETA";
+    result = vs_multi_edit(TEST_FILE, searches, replaces, 2, &total);
+    content = read_file(TEST_FILE);
+    check(result != NULL && strstr(result, "ERROR") != NULL,
+          "invalid later pair returns an error");
+    check(total == 0, "invalid batch reports zero replacements");
+    check(content != NULL && strcmp(content, "alpha beta") == 0,
+          "invalid batch leaves the file unchanged");
+    free(result);
+    free(content);
+
+    /* Pairs are intentionally sequential: later edits see earlier results. */
+    printf("  ordered edits:\n");
+    write_file(TEST_FILE, "one two");
+    searches[0] = "one";
+    replaces[0] = "first";
+    searches[1] = "first";
+    replaces[1] = "1st";
+    result = vs_multi_edit(TEST_FILE, searches, replaces, 2, &total);
+    content = read_file(TEST_FILE);
+    check(result != NULL && strstr(result, "OK") != NULL && total == 2,
+          "ordered edits count both sequential replacements");
+    check(content != NULL && strcmp(content, "1st two") == 0,
+          "later edit sees the result of the earlier edit");
+    free(result);
+    free(content);
+
     /* Empty input and replacements that grow across successive passes. */
     write_file(TEST_FILE, "");
     searches[0] = "x"; replaces[0] = "";
@@ -147,6 +180,32 @@ int main(void) {
     content = read_file(TEST_FILE);
     check(result && strstr(result, "OK") && total == 2 && content && strcmp(content, "012345678901234567890123456789bcdefghijklmnopqrstuvwx") == 0, "successive growing replacements");
     free(result); free(content);
+
+    /* Regression: files larger than the former 64 KiB limit are editable. */
+    printf("  large file regression:\n");
+    {
+        const size_t large_size = 70000;
+        FILE *large = fopen(TEST_FILE, "w");
+        size_t i;
+        if (large) {
+            for (i = 0; i < large_size; i++) fputc('a', large);
+            fseek(large, 66000, SEEK_SET);
+            fputs("needle", large);
+            fclose(large);
+        }
+        searches[0] = "needle";
+        replaces[0] = "FOUND";
+        result = vs_multi_edit(TEST_FILE, searches, replaces, 1, &total);
+        content = read_file(TEST_FILE);
+        check(result != NULL && strstr(result, "OK") != NULL,
+              "large file edit returns OK");
+        check(total == 1, "large file edit finds the replacement");
+        check(content != NULL && strlen(content) == large_size - 1 &&
+              strncmp(content + 66000, "FOUND", 5) == 0,
+              "large file replacement preserves the rest of the content");
+        free(result);
+        free(content);
+    }
 
     unlink(TEST_FILE);
 
