@@ -795,44 +795,41 @@ char *vs_build_system_prompt(const VSContext *c){
        go to subagents in parallel batches, trivial lookups do not. */
     const char *subdoc=
         "SUBAGENTS: [[VS_TOOL subagent task=\"COMPLETE SELF-CONTAINED TASK\"]] (also exposed to tool-aware providers as the native 'subagent' tool) starts an agent with a separate context and the same tools and returns its report as SUBAGENT_RESULT. The subagent automatically receives a bounded digest of the recent conversation and your open TODOs, but not the full transcript; still give it the full task text, because it cannot see anything outside the digest. DELEGATE, DO NOT SERIALIZE, when any trigger matches: (1) two or more independent investigations across different files, packages, or questions — launch them as parallel subagents in ONE batch instead of reading everything yourself step by step; (2) any review, audit, test-analysis, or 'check whether X' request — delegate it; (3) multi-part research whose result fits in a short report. Give each subagent a bounded, complete, verifiable task and incorporate and verify its results. After plan acceptance, batch multiple subagent directives alone with the same ready task_id to run them concurrently; manual mode permits only one directive per approval. Subagents have separate contexts but may share the filesystem: avoid overlapping concurrent writes and do not assume worktree isolation. Do NOT delegate trivial single-lookup work — a direct read is cheaper.\n\n";
-    /* Build skills fragment from loaded inline skills */
+    /* Write headings first: shifting a populated fixed-size buffer can
+       overflow it, and snprintf returns the wanted (not stored) length. */
     char skills_frag[2048];skills_frag[0]=0;
     if(c->skill_count>0){
         int i;size_t pos=0;
         for(i=0;i<c->skill_count&&i<16&&pos<sizeof(skills_frag)-256;i++){
             if(c->skills[i].mode==VS_SKILL_MODE_INLINE&&c->skills[i].prompt[0]){
-                int n=snprintf(skills_frag+pos,sizeof(skills_frag)-pos,
+                size_t left;int n;
+                if(!pos)pos=(size_t)snprintf(skills_frag,sizeof(skills_frag),
+                    "SKILLS (loaded from ~/.vibesolaris/skills/):\n");
+                left=sizeof(skills_frag)-pos;
+                n=snprintf(skills_frag+pos,left,
                     "INLINE SKILL '%s': %s\n\n",c->skills[i].name,c->skills[i].prompt);
-                if(n>0)pos+=(size_t)n;
+                if(n>0)pos+=(size_t)n<left?(size_t)n:left-1;
             }
         }
-        if(pos>0){
-            int p=(int)pos;while(p>0&&skills_frag[p-1]=='\n')skills_frag[--p]=0;
-            int h=(int)strlen("SKILLS (loaded from ~/.vibesolaris/skills/):\n")+p+2;
-            memmove(skills_frag+h,skills_frag,(size_t)p+1);
-            memcpy(skills_frag,"SKILLS (loaded from ~/.vibesolaris/skills/):\n",h-1);
-        }
     }
-    /* Build memory fragment from loaded memory entries */
+    /* Build memory fragment from loaded memory entries. */
     char memory_frag[1024];memory_frag[0]=0;
     if(c->memory.entry_count>0){
         int i;size_t pos=0;
         int shown=0;
         for(i=c->memory.entry_count-1;i>=0&&shown<20&&pos<sizeof(memory_frag)-256;i--){
-            VSMemoryEntry *e=&c->memory.entries[i];
+            const VSMemoryEntry *e=&c->memory.entries[i];
             if(e->key[0]){
-                int n=snprintf(memory_frag+pos,sizeof(memory_frag)-pos,
+                size_t left;int n;
+                if(!pos)pos=(size_t)snprintf(memory_frag,sizeof(memory_frag),
+                    "MEMORY (recent entries from ~/.vibesolaris/memory.jsonl):\n");
+                left=sizeof(memory_frag)-pos;
+                n=snprintf(memory_frag+pos,left,
                     "  [%s] %s: %s\n",
                     e->type==VS_MEMORY_TYPE_NOTE?"note":e->type==VS_MEMORY_TYPE_PREF?"pref":e->type==VS_MEMORY_TYPE_CONTEXT?"context":"skill_ref",
                     e->key,e->value);
-                if(n>0){pos+=(size_t)n;shown++;}
+                if(n>0){pos+=(size_t)n<left?(size_t)n:left-1;shown++;}
             }
-        }
-        if(pos>0){
-            int p=(int)pos;while(p>0&&memory_frag[p-1]=='\n')memory_frag[--p]=0;
-            int h=(int)strlen("MEMORY (recent entries from ~/.vibesolaris/memory.jsonl):\n")+p+2;
-            memmove(memory_frag+h,memory_frag,(size_t)p+1);
-            memcpy(memory_frag,"MEMORY (recent entries from ~/.vibesolaris/memory.jsonl):\n",h-1);
         }
     }
     char *mcp=vs_mcp_prompt_fragment(c);

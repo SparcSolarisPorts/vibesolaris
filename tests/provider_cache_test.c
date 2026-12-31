@@ -76,6 +76,35 @@ static int run_openai(VSContext *c){
 int main(void){
     VSContext c;memset(&c,0,sizeof(c));
     c.cache_enabled=1;strcpy(c.cache_key,"provider-cache-test-key");
+    /* Startup prompt construction must handle saved memory larger than its
+     * fixed-size fragment without an overflowing shift or snprintf cursor. */
+    c.memory.entry_count=2;
+    {
+        int i;
+        for(i=0;i<c.memory.entry_count;i++){
+            VSMemoryEntry *e=&c.memory.entries[i];
+            snprintf(e->key,sizeof(e->key),"startup-memory-%d",i);
+            memset(e->value,'m',sizeof(e->value)-1);
+            e->value[sizeof(e->value)-1]=0;
+            e->type=VS_MEMORY_TYPE_NOTE;
+        }
+    }
+    c.skill_count=1;
+    c.skills[0].mode=VS_SKILL_MODE_INLINE;
+    strcpy(c.skills[0].name,"startup-skill");
+    memset(c.skills[0].prompt,'s',sizeof(c.skills[0].prompt)-1);
+    c.skills[0].prompt[sizeof(c.skills[0].prompt)-1]=0;
+    {
+        char *prompt=vs_build_system_prompt(&c);
+        if(!prompt||!strstr(prompt,"SKILLS (loaded from")||
+           !strstr(prompt,"INLINE SKILL 'startup-skill': ssss")||
+           !strstr(prompt,"MEMORY (recent entries from")||
+           !strstr(prompt,"startup-memory-1: mmmm")){
+            fprintf(stderr,"startup prompt lost skills or memory content\n");
+            free(prompt);return 11;
+        }
+        free(prompt);
+    }
     /* Round 1: Anthropic mode must advertise ephemeral cache breakpoints. */
     if(!run_anthropic(&c)){fprintf(stderr,"Anthropic request missing cache_control\nbody=%s\n",last_body);return 1;}
     /* Round 2: OpenAI mode must send the shared cache key and cache options. */
